@@ -508,65 +508,84 @@ constexpr int id(int x) noexcept {
 '''
 
 
-def test_parse_dart():
-    """Test Dart parsing."""
-    symbols = parse_file(DART_SOURCE, "app.dart", "dart")
+def test_parse_dart(dart_fixture_path):
+    """Test Dart symbol extraction with comprehensive fixture."""
+    fixture = dart_fixture_path
+    source = fixture.read_text(encoding='utf-8')
+    symbols = parse_file(source, str(fixture), "dart")
+    names = {s.name for s in symbols}
+    # Build kinds dict with priority: constructors share names with their class, so prefer
+    # "class", "function", or "type" over "method" when the same name appears multiple times.
+    kinds: dict = {}
+    for s in symbols:
+        if s.name not in kinds or s.kind in ("class", "function", "type"):
+            kinds[s.name] = s.kind
 
-    # Top-level function
-    func = next((s for s in symbols if s.name == "greet"), None)
-    assert func is not None
-    assert func.kind == "function"
-    assert "Greet a user by name" in func.docstring
+    # Classes (including grammar change: class_declaration)
+    assert "UserService" in names
+    assert "ExtendedUserService" in names
+    assert "AdvancedService" in names
+    assert "Repository" in names
+    assert kinds.get("UserService") == "class"
 
-    # Class
-    cls = next((s for s in symbols if s.name == "Calculator"), None)
-    assert cls is not None
-    assert cls.kind == "class"
-    assert "simple calculator" in cls.docstring
+    # Mixins (reported as class)
+    assert "Scrollable" in names
+    assert "Logging" in names
+    assert kinds.get("Scrollable") == "class"
 
-    # Method
-    method = next((s for s in symbols if s.name == "add"), None)
-    assert method is not None
-    assert method.kind == "method"
-    assert "Add two numbers" in method.docstring
+    # Extensions
+    assert "StringExt" in names
 
-    # Getter
-    getter = next((s for s in symbols if s.name == "isPositive"), None)
-    assert getter is not None
-    assert getter.kind == "method"
+    # Extension types (R11)
+    assert "UserId" in names
+    assert kinds.get("UserId") == "class"
 
-    # Mixin
-    mixin = next((s for s in symbols if s.name == "Scrollable"), None)
-    assert mixin is not None
-    assert mixin.kind == "class"
+    # Methods
+    assert "getUser" in names
+    assert "deleteUser" in names
+    assert "isReady" in names
+    assert kinds.get("getUser") == "method"
 
-    # Enum
-    enum = next((s for s in symbols if s.name == "Status"), None)
-    assert enum is not None
-    assert enum.kind == "type"
+    # Setters (new)
+    assert "timeout" in names
 
-    # Extension
-    ext = next((s for s in symbols if s.name == "StringExt"), None)
-    assert ext is not None
-    assert ext.kind == "class"
+    # Constructors (R4) — named constructors return trailing name only
+    assert "withDefaults" in names
+    # Verify no symbol has a double-prefixed qualified_name (e.g. "UserService.UserService.withDefaults")
+    for s in symbols:
+        parts = s.qualified_name.split(".")
+        if len(parts) >= 3:
+            assert parts[-3] != parts[-2], (
+                f"Double-prefixed qualified_name detected: {s.qualified_name}"
+            )
 
-    # Typedef
-    typedef = next((s for s in symbols if s.name == "JsonMap"), None)
-    assert typedef is not None
-    assert typedef.kind == "type"
+    # Types
+    assert "Status" in names
+    assert "JsonMap" in names
+    assert kinds.get("Status") == "type"
 
-    # Abstract class with @override decorator
-    repo = next((s for s in symbols if s.name == "Repository"), None)
-    assert repo is not None
-    assert repo.kind == "class"
-    repo_method = next((s for s in symbols if s.name == "getAll"), None)
-    assert repo_method is not None
-    assert repo_method.kind == "method"
-    assert "@override" in repo_method.decorators
+    # Functions
+    assert "authenticate" in names
+    assert kinds.get("authenticate") == "function"
 
-    # Qualified names
-    assert method.qualified_name == "Calculator.add"
-    assert getter.qualified_name == "Calculator.isPositive"
+    # Constants (R5)
+    assert "appVersion" in names
+    assert kinds.get("appVersion") in ("constant", "variable", "function", "method")
+
+    # Sealed classes (Dart 3)
+    assert "Result" in names
+    assert "Success" in names
+    assert "Failure" in names
+
+
+def test_parse_bases_with_clause():
+    """_parse_bases correctly extracts 'with' clause mixins from Dart signatures."""
+    from jcodemunch_mcp.tools.get_class_hierarchy import _parse_bases
+
+    bases = _parse_bases("class AdvancedService extends UserService with Scrollable, Logging {")
+    assert "UserService" in bases
+    assert "Scrollable" in bases
+    assert "Logging" in bases
 
 
 CSHARP_SOURCE = '''

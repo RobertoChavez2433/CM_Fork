@@ -1,6 +1,20 @@
 """Shared pytest fixtures for jcodemunch-mcp tests."""
 
+from pathlib import Path
+
 import pytest
+
+
+@pytest.fixture
+def dart_fixture_path():
+    """Return the Path to the shared Dart sample fixture file."""
+    return Path(__file__).parent / "fixtures" / "dart" / "sample.dart"
+
+
+@pytest.fixture
+def dart_fixture_content(dart_fixture_path):
+    """Return the text content of the shared Dart sample fixture file."""
+    return dart_fixture_path.read_text()
 
 
 @pytest.fixture(autouse=True)

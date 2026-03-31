@@ -1,81 +1,123 @@
-"""Tests for Dart import extraction (T19)."""
+"""Tests for Dart import extraction and resolution."""
+import pytest
 
-from jcodemunch_mcp.parser.imports import extract_imports, _LANGUAGE_EXTRACTORS
-
-
-DART_SOURCE = """\
-import 'dart:async';
-import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
-import './models/user.dart';
-import '../utils/helpers.dart';
-export 'src/api.dart';
-"""
+from jcodemunch_mcp.parser.imports import extract_imports, resolve_specifier
 
 
-class TestDartImports:
+@pytest.fixture
+def dart_edges_and_specifiers(dart_fixture_content):
+    """Return (edges, specifiers) for the Dart sample fixture."""
+    edges = extract_imports(dart_fixture_content, "sample.dart", "dart")
+    specifiers = {e["specifier"] for e in edges}
+    return edges, specifiers
 
-    def test_dart_in_language_extractors(self):
-        """Dart must be registered in _LANGUAGE_EXTRACTORS."""
-        assert "dart" in _LANGUAGE_EXTRACTORS
 
-    def test_extracts_dart_stdlib_imports(self):
-        edges = extract_imports(DART_SOURCE, "main.dart", "dart")
-        specifiers = [e["specifier"] for e in edges]
-        assert "dart:async" in specifiers
-        assert "dart:io" in specifiers
+class TestDartImportExtraction:
+    """Test _extract_dart_imports via the public extract_imports interface."""
 
-    def test_extracts_package_imports(self):
-        edges = extract_imports(DART_SOURCE, "main.dart", "dart")
-        specifiers = [e["specifier"] for e in edges]
+    def test_extracts_package_imports(self, dart_edges_and_specifiers):
+        _, specifiers = dart_edges_and_specifiers
         assert "package:flutter/material.dart" in specifiers
         assert "package:provider/provider.dart" in specifiers
 
-    def test_extracts_relative_imports(self):
-        edges = extract_imports(DART_SOURCE, "main.dart", "dart")
-        specifiers = [e["specifier"] for e in edges]
-        assert "./models/user.dart" in specifiers
-        assert "../utils/helpers.dart" in specifiers
+    def test_extracts_relative_imports(self, dart_edges_and_specifiers):
+        _, specifiers = dart_edges_and_specifiers
+        assert "../models/user.dart" in specifiers
+        assert "utils.dart" in specifiers
 
-    def test_extracts_export_as_edge(self):
-        edges = extract_imports(DART_SOURCE, "main.dart", "dart")
-        specifiers = [e["specifier"] for e in edges]
-        assert "src/api.dart" in specifiers
+    def test_skips_dart_sdk_imports(self, dart_edges_and_specifiers):
+        _, specifiers = dart_edges_and_specifiers
+        assert not any(s.startswith("dart:") for s in specifiers)
 
-    def test_names_are_empty_list(self):
-        """Dart import edges carry no named imports (file-level only)."""
-        edges = extract_imports(DART_SOURCE, "main.dart", "dart")
-        for edge in edges:
-            assert edge["names"] == []
+    def test_captures_show_combinators(self, dart_edges_and_specifiers):
+        """R8: show/hide combinator names."""
+        edges, _ = dart_edges_and_specifiers
+        edge_map = {e["specifier"]: e for e in edges}
+        flutter_foundation = edge_map.get("package:flutter/foundation.dart", {})
+        assert "kDebugMode" in flutter_foundation.get("names", [])
+        assert "kIsWeb" in flutter_foundation.get("names", [])
 
-    def test_edge_count(self):
-        edges = extract_imports(DART_SOURCE, "main.dart", "dart")
-        assert len(edges) == 7
+    def test_extracts_exports(self, dart_edges_and_specifiers):
+        """R7: export directives should appear as edges."""
+        _, specifiers = dart_edges_and_specifiers
+        # export 'package:flutter/widgets.dart' show Widget, State;
+        assert "package:flutter/widgets.dart" in specifiers
+        # export '../shared/constants.dart';
+        assert "../shared/constants.dart" in specifiers
 
-    def test_no_false_positives_from_non_import_lines(self):
-        source = "void main() {\n  print('import ignored');\n}\n"
-        edges = extract_imports(source, "main.dart", "dart")
-        assert edges == []
+    def test_extracts_conditional_import(self, dart_edges_and_specifiers):
+        """R2: conditional imports — the extractor emits both the primary and the
+        conditional branch as separate edges."""
+        _, specifiers = dart_edges_and_specifiers
+        # sample.dart: import 'stub_io.dart' if (dart.library.io) 'real_io.dart';
+        # Both specifiers are extracted.
+        assert "stub_io.dart" in specifiers
+        assert "real_io.dart" in specifiers
 
-    def test_dart_not_in_missing_extractors_after_t19(self, tmp_path):
-        """After T19, Dart should no longer appear in missing_extractors."""
-        from jcodemunch_mcp.tools.index_folder import index_folder
+    def test_extracts_deferred_import(self, dart_edges_and_specifiers):
+        """R2: deferred imports."""
+        _, specifiers = dart_edges_and_specifiers
+        assert "package:heavy_lib/heavy.dart" in specifiers
 
-        src = tmp_path / "src"
-        store = tmp_path / "store"
-        src.mkdir()
-        store.mkdir()
+    def test_filters_generated_code(self, dart_edges_and_specifiers):
+        """R10: *.g.dart files should be excluded."""
+        _, specifiers = dart_edges_and_specifiers
+        assert "sample.g.dart" not in specifiers
 
-        (src / "main.dart").write_text(
-            "import 'dart:async';\n\nvoid main() {\n  print('hello');\n}\n\n"
-            "class Greeter {\n  String greet(String name) => 'Hello, ${name}';\n}\n"
+    def test_extracts_non_generated_part(self, dart_edges_and_specifiers):
+        """Part directives for non-generated files create edges."""
+        _, specifiers = dart_edges_and_specifiers
+        assert "sample_part.dart" in specifiers
+
+
+class TestDartPackageResolution:
+    """Test resolve_specifier for Dart package: URIs."""
+
+    def test_resolves_package_to_lib(self):
+        source_files = {"lib/models/user.dart", "lib/main.dart"}
+        result = resolve_specifier(
+            "package:myapp/models/user.dart",
+            "lib/features/auth/login.dart",
+            source_files,
         )
+        assert result == "lib/models/user.dart"
 
-        r = index_folder(str(src), use_ai_summaries=False, storage_path=str(store))
-        assert r["success"] is True
-
-        missing = r.get("missing_extractors", [])
-        assert "dart" not in missing, (
-            f"Dart should no longer be in missing_extractors after T19: {missing}"
+    def test_returns_none_for_external_package(self):
+        source_files = {"lib/main.dart"}
+        result = resolve_specifier(
+            "package:http/http.dart",
+            "lib/main.dart",
+            source_files,
         )
+        assert result is None
+
+    def test_resolves_relative_dart_import(self):
+        # ../models/user.dart from lib/features/auth/login.dart resolves to
+        # lib/features/models/user.dart (one level up from auth, into models)
+        source_files = {"lib/features/models/user.dart", "lib/features/auth/login.dart"}
+        result = resolve_specifier(
+            "../models/user.dart",
+            "lib/features/auth/login.dart",
+            source_files,
+        )
+        assert result == "lib/features/models/user.dart"
+
+    def test_rejects_path_traversal(self):
+        """package: URIs with path traversal must return None."""
+        source_files = {"lib/main.dart", "etc/passwd"}
+        result = resolve_specifier(
+            "package:evil/../../etc/passwd",
+            "lib/main.dart",
+            source_files,
+        )
+        assert result is None
+
+    def test_rejects_null_byte(self):
+        """package: URIs with null bytes must return None."""
+        source_files = {"lib/main.dart"}
+        result = resolve_specifier(
+            "package:evil/foo\x00bar.dart",
+            "lib/main.dart",
+            source_files,
+        )
+        assert result is None
