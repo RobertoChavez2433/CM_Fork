@@ -244,6 +244,174 @@ def _extract_swift_imports(content: str) -> list[dict]:
     return [{"specifier": m.group(1), "names": []} for m in _SWIFT_IMPORT.finditer(content)]
 
 
+# --- Dart imports (R2, R7, R8, R10) ---
+
+# WHY: Dart has many import forms — package:, dart:, relative, export, part, part of,
+# conditional, deferred, show/hide/as. We use regex rather than tree-sitter because
+# the import structure is simple and regex matches the pattern used by all other extractors.
+
+_DART_IMPORT_RE = re.compile(
+    r"""^[ \t]*(?:import|export)\s+['"]([^'"]+)['"]\s*"""
+    r"""(?:deferred\s+)?"""
+    r"""(?:as\s+\w+\s*)?"""
+    r"""(?:(show|hide)\s+([^;'"\n]+?))?"""
+    r"""\s*;""",
+    re.MULTILINE,
+)
+
+_DART_PART_RE = re.compile(
+    r"""^[ \t]*part\s+['"]([^'"]+)['"]\s*;""",
+    re.MULTILINE,
+)
+
+_DART_PART_OF_RE = re.compile(
+    r"""^[ \t]*part\s+of\s+['"]([^'"]+)['"]\s*;""",
+    re.MULTILINE,
+)
+
+# Conditional imports: import 'default.dart' if (dart.library.io) 'platform.dart';
+# WHY: Only capture the two URIs; skip trailing combinators to avoid ReDoS from nested quantifiers.
+_DART_CONDITIONAL_IMPORT_RE = re.compile(
+    r"""^[ \t]*import\s+['"]([^'"]+)['"]\s+if\s*\([^)]+\)\s+['"]([^'"]+)['"][^;]*;""",
+    re.MULTILINE,
+)
+
+# WHY: Generated code files should not pollute the import graph.
+# *.g.dart = json_serializable/built_value, *.freezed.dart = freezed,
+# *.mocks.dart = mockito (R10)
+_DART_GENERATED_SUFFIXES = (".g.dart", ".freezed.dart", ".mocks.dart", ".gr.dart", ".config.dart")
+
+
+def _is_dart_generated(specifier: str) -> bool:
+    """Check if a specifier points to a generated Dart file."""
+    return any(specifier.endswith(suffix) for suffix in _DART_GENERATED_SUFFIXES)
+
+
+# WHY: Dart package: URIs map to lib/ directories. A `package:foo/bar.dart` import
+# resolves to `lib/bar.dart` within the package named `foo`. For the current project,
+# we read pubspec.yaml to discover the package name, then map package:self/ → lib/.
+# External packages are unresolvable within the project source tree.
+
+# NOTE: _find_pubspec_package_name() has been removed (YAGNI — it was stubbed out,
+# returned None, and was never called). Resolution is handled by _resolve_dart_package_import.
+
+
+def _build_normalized_path_map(source_files: set[str]) -> dict[str, str]:
+    """Build a forward-slash-normalized path → original path mapping.
+
+    WHY: Avoids O(n) string normalization per call to _resolve_dart_package_import.
+    Callers should build once and pass to repeated resolution calls.
+    """
+    result: dict[str, str] = {}
+    for sf in source_files:
+        result[sf.replace("\\", "/")] = sf
+    return result
+
+
+def _resolve_dart_package_import(
+    specifier: str,
+    norm_map: dict[str, str],
+) -> str | None:
+    """Resolve a package: URI to a source file path.
+
+    Strategy: package:foo/bar.dart → look for lib/bar.dart in source files.
+    This works for self-package imports (the most common case in a single-repo).
+
+    Args:
+        specifier: The package: URI to resolve.
+        norm_map: Pre-built normalized-path → original-path dict from
+            :func:`_build_normalized_path_map`.
+    """
+    if not specifier.startswith("package:"):
+        return None
+
+    # package:foo/bar/baz.dart → bar/baz.dart (strip package:foo/)
+    parts = specifier[len("package:"):].split("/", 1)
+    if len(parts) < 2:
+        return None
+    _package_name, rest = parts[0], parts[1]
+
+    # WHY: Defense-in-depth — reject null bytes and path traversal attempts like package:foo/../../etc/passwd
+    if "\x00" in rest:
+        return None
+    candidate = posixpath.normpath(f"lib/{rest}")
+    if candidate.startswith("..") or posixpath.isabs(candidate):
+        return None
+
+    # O(1) direct match on normalized path
+    if candidate in norm_map:
+        return norm_map[candidate]
+    # Suffix match fallback for paths with repo-root prefixes
+    suffix = f"/{candidate}"
+    for norm, orig in norm_map.items():
+        if norm.endswith(suffix):
+            return orig
+
+    return None
+
+
+def _extract_dart_imports(content: str) -> list[dict]:
+    """Extract Dart import/export/part edges from file content."""
+    edges: list[dict] = []
+    seen: set[str] = set()
+
+    # WHY: Conditional imports have two specifiers — capture both
+    for m in _DART_CONDITIONAL_IMPORT_RE.finditer(content):
+        for specifier in [m.group(1).strip(), m.group(2).strip()]:
+            if specifier.startswith("dart:") or _is_dart_generated(specifier):
+                continue
+            if specifier not in seen:
+                seen.add(specifier)
+                edges.append({"specifier": specifier, "names": []})
+
+    for m in _DART_IMPORT_RE.finditer(content):
+        specifier = m.group(1).strip()
+
+        # WHY: dart: SDK imports resolve to the SDK, not project files — skip them
+        if specifier.startswith("dart:"):
+            continue
+
+        # WHY: Generated code filtering (R10) — exclude *.g.dart etc.
+        if _is_dart_generated(specifier):
+            continue
+
+        # WHY: show/hide combinators (R8) — group 2 is the keyword, group 3 is the names.
+        # Only capture names for `show` directives; `hide` names are NOT imported names.
+        names: list[str] = []
+        if m.group(2) == "show" and m.group(3):
+            names = [n.strip() for n in m.group(3).split(",") if n.strip()]
+
+        if specifier not in seen:
+            seen.add(specifier)
+            edges.append({"specifier": specifier, "names": names})
+        else:
+            # Merge names into existing entry — conditional imports may add names later
+            if names:
+                for e in edges:
+                    if e["specifier"] == specifier:
+                        e["names"] = sorted(set(e["names"]) | set(names))
+                        break
+
+    # part directives create a tight coupling — the part file is effectively
+    # part of this file's compilation unit
+    for m in _DART_PART_RE.finditer(content):
+        specifier = m.group(1).strip()
+        if _is_dart_generated(specifier):
+            continue
+        if specifier not in seen:
+            seen.add(specifier)
+            edges.append({"specifier": specifier, "names": []})
+
+    # part-of is the reverse edge — this file is part of the parent
+    for m in _DART_PART_OF_RE.finditer(content):
+        specifier = m.group(1).strip()
+        if specifier not in seen:
+            seen.add(specifier)
+            edges.append({"specifier": specifier, "names": []})
+
+    return edges
+
+
 def _extract_scala_imports(content: str) -> list[dict]:
     edges = []
     for m in _SCALA_IMPORT.finditer(content):
@@ -311,6 +479,7 @@ _LANGUAGE_EXTRACTORS = {
     "csharp": _extract_csharp_imports,
     "php": _extract_php_imports,
     "swift": _extract_swift_imports,
+    "dart": _extract_dart_imports,
     "scala": _extract_scala_imports,
     "haskell": _extract_haskell_imports,
     "sql": _extract_sql_dbt_imports,
@@ -343,11 +512,15 @@ def extract_imports(content: str, file_path: str, language: str) -> list[dict]:
 _JS_EXTENSIONS = (".js", ".ts", ".jsx", ".tsx", ".vue", ".mjs", ".cjs", ".svelte")
 _PY_EXTENSIONS = (".py",)
 _RUBY_EXTENSIONS = (".rb",)
-_ALL_EXTENSIONS = _JS_EXTENSIONS + _PY_EXTENSIONS + _RUBY_EXTENSIONS + (".go",)
+_ALL_EXTENSIONS = _JS_EXTENSIONS + _PY_EXTENSIONS + _RUBY_EXTENSIONS + (".go", ".dart")
 
 # Cache for SQL stem lookups — avoids O(n) scans when resolve_specifier is
 # called repeatedly with the same source_files set (common in tight loops).
 _sql_stem_cache: tuple[int, dict[str, str]] = (0, {})
+
+# Cache for normalized path map — avoids rebuilding per resolve_specifier call
+# when resolving Dart package: imports in tight loops.
+_norm_map_cache: tuple[int, dict[str, str]] = (0, {})
 
 
 def _get_sql_stems(source_files: set[str]) -> dict[str, str]:
@@ -364,6 +537,17 @@ def _get_sql_stems(source_files: set[str]) -> dict[str, str]:
                 stems[stem] = sf
     _sql_stem_cache = (sf_id, stems)
     return stems
+
+
+def _get_norm_map(source_files: set[str]) -> dict[str, str]:
+    """Return a normalized-path map for Dart package resolution, cached by set identity."""
+    global _norm_map_cache
+    sf_id = id(source_files)
+    if _norm_map_cache[0] == sf_id:
+        return _norm_map_cache[1]
+    norm_map = _build_normalized_path_map(source_files)
+    _norm_map_cache = (sf_id, norm_map)
+    return norm_map
 
 
 def _candidates(base: str) -> list[str]:
@@ -519,6 +703,14 @@ def resolve_specifier(
     Returns:
         The matching source file path, or None if unresolvable.
     """
+    # WHY: Dart package: URIs need special resolution — they map to lib/ directories
+    if specifier.startswith("package:"):
+        norm_map = _get_norm_map(source_files)
+        result = _resolve_dart_package_import(specifier, norm_map)
+        if result:
+            return result
+        return None  # External package — not in our source tree
+
     # Relative import
     if specifier.startswith("."):
         importer_dir = posixpath.dirname(importer_path)

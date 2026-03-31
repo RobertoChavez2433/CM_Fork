@@ -1,4 +1,8 @@
-"""Blast-radius analysis: find files affected by changing a symbol."""
+"""Blast-radius analysis: find files affected by changing a symbol.
+
+Supports all indexed languages including Dart. For Dart projects, package: URIs
+are resolved to lib/ paths automatically.
+"""
 
 import re
 import time

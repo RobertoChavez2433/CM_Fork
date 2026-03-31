@@ -7,6 +7,15 @@ from tree_sitter_language_pack import get_parser
 from .symbols import Symbol, make_symbol_id, compute_content_hash
 from .languages import LanguageSpec, LANGUAGE_REGISTRY
 
+# WHY: nielsenko/tree-sitter-dart has better Dart 3.x support than the
+# grammar bundled in tree-sitter-language-pack. Graceful fallback if not installed.
+try:
+    from tree_sitter_dart import language as _dart_language
+    from tree_sitter import Language as _TsLanguage, Parser as _TsParser
+    _NIELSENKO_DART_PARSER = _TsParser(_TsLanguage(_dart_language()))
+except ImportError:
+    _NIELSENKO_DART_PARSER = None
+
 
 def parse_file(content: str, filename: str, language: str, source_bytes: Optional[bytes] = None) -> list[Symbol]:
     """Parse source code and extract symbols using tree-sitter.
@@ -106,7 +115,11 @@ def _parse_with_spec(
 ) -> list[Symbol]:
     """Parse source bytes using one language spec."""
     try:
-        parser = get_parser(spec.ts_language)
+        # WHY: Use nielsenko grammar for Dart if available (better Dart 3.x parse success)
+        if spec.ts_language == "dart" and _NIELSENKO_DART_PARSER is not None:
+            parser = _NIELSENKO_DART_PARSER
+        else:
+            parser = get_parser(spec.ts_language)
         tree = parser.parse(source_bytes)
     except Exception:
         return []
@@ -253,6 +266,38 @@ def _walk_tree(
         )
 
 
+def _has_dart_const_or_final(node, source_bytes: bytes) -> bool:
+    """Check whether a Dart AST node (or its ancestors) carries a const/final keyword.
+
+    Checks three levels: children of *node*, the preceding named sibling of *node*,
+    and children of *node*'s parent (grandparent of the original declaration).
+    """
+    _KW_TEXTS = frozenset(("const", "final"))
+    _KW_TYPES = frozenset(("const_builtin", "final_builtin", "const", "final"))
+
+    def _check_children(parent) -> bool:
+        for child in parent.children:
+            txt = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace")
+            if txt in _KW_TEXTS or child.type in _KW_TYPES:
+                return True
+        return False
+
+    # 1. Children of the node itself
+    if _check_children(node):
+        return True
+    # 2. Preceding named sibling (keyword is a sibling of the list node)
+    prev = node.prev_named_sibling
+    if prev:
+        prev_text = source_bytes[prev.start_byte:prev.end_byte].decode("utf-8", errors="replace")
+        if prev_text in _KW_TEXTS or prev.type in _KW_TYPES:
+            return True
+    # 3. Grandparent's children
+    grandparent = node.parent
+    if grandparent and _check_children(grandparent):
+        return True
+    return False
+
+
 def _extract_symbol(
     node,
     spec: LanguageSpec,
@@ -361,13 +406,65 @@ def _extract_name(node, spec: LanguageSpec, source_bytes: bytes) -> Optional[str
                 return source_bytes[child.start_byte:child.end_byte].decode("utf-8")
         return None
 
-    # Dart: method_signature wraps function_signature or getter_signature
+    # WHY: Dart constructors — constructor_signature may have a named child or
+    # use the parent class name. Named constructors like Foo.bar() have the name
+    # as "bar" in a dot-qualified form. We return only the trailing part for named
+    # constructors (e.g. "withDefaults") because _extract_symbol prepends the parent
+    # class name, avoiding double-prefixing like "Foo.Foo.withDefaults".
+    # WHY: constant_constructor_signature handles "const ClassName(...)" forms.
+    if node.type in ("constructor_signature", "constant_constructor_signature",
+                      "factory_constructor_signature", "redirecting_factory_constructor_signature") and spec.ts_language == "dart":
+        # For named constructors: identifier "." identifier — return only the name part
+        identifiers = [child for child in node.children if child.type == "identifier"]
+        if len(identifiers) >= 2:
+            # Named constructor: ClassName.name(...) → return just "name"
+            name_part = source_bytes[identifiers[1].start_byte:identifiers[1].end_byte].decode("utf-8", errors="replace")
+            return name_part
+        elif len(identifiers) == 1:
+            # Default or const constructor: just ClassName(...)
+            return source_bytes[identifiers[0].start_byte:identifiers[0].end_byte].decode("utf-8", errors="replace")
+        # Fallback: walk up to find containing class
+        # WHY: nielsenko grammar uses class_declaration; language-pack uses class_definition
+        parent = node.parent
+        depth = 0
+        while parent and depth < 50:
+            depth += 1
+            if parent.type in ("class_declaration", "class_definition", "class_body"):
+                if parent.type == "class_body":
+                    parent = parent.parent
+                    continue
+                # class has identifier as direct child (no "name" named field in some grammars)
+                name_via_field = parent.child_by_field_name("name")
+                if name_via_field:
+                    return source_bytes[name_via_field.start_byte:name_via_field.end_byte].decode("utf-8", errors="replace")
+                for child in parent.children:
+                    if child.type == "identifier":
+                        return source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace")
+            parent = parent.parent
+        return None
+
+    # WHY: Dart extension types (Dart 3) — extension type UserId(int value) implements int {}
+    if node.type == "extension_type_declaration" and spec.ts_language == "dart":
+        name_node = node.child_by_field_name("name")
+        if name_node:
+            return source_bytes[name_node.start_byte:name_node.end_byte].decode("utf-8", errors="replace")
+        # Fallback: first type_identifier child
+        for child in node.children:
+            if child.type == "type_identifier":
+                return source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace")
+        return None
+
+    # Dart: method_signature wraps function_signature, getter_signature, setter_signature,
+    # or factory_constructor_signature
     if node.type == "method_signature":
         for child in node.children:
-            if child.type in ("function_signature", "getter_signature"):
+            if child.type in ("function_signature", "getter_signature", "setter_signature"):
                 name_node = child.child_by_field_name("name")
                 if name_node:
-                    return source_bytes[name_node.start_byte:name_node.end_byte].decode("utf-8")
+                    return source_bytes[name_node.start_byte:name_node.end_byte].decode("utf-8", errors="replace")
+            # WHY: factory constructors are extracted via the constructor handler below
+            if child.type == "factory_constructor_signature":
+                return _extract_name(child, spec, source_bytes)
         return None
 
     # Dart: type_alias name is the first type_identifier child
@@ -683,10 +780,23 @@ def _extract_preceding_comments(node, source_bytes: bytes) -> str:
         comment_text = source_bytes[prev.start_byte:prev.end_byte].decode("utf-8")
         comments.insert(0, comment_text)
         prev = prev.prev_named_sibling
-    
+
+    # WHY: Dart nielsenko grammar wraps methods in class_member/declaration nodes.
+    # When no preceding sibling comment is found on the node itself, walk up through
+    # transparent wrapper nodes to find the comment at the container level.
+    if not comments and node.parent and node.parent.type in ("class_member", "declaration"):
+        wrapper = node.parent
+        prev = wrapper.prev_named_sibling
+        while prev and prev.type in ("annotation", "marker_annotation"):
+            prev = prev.prev_named_sibling
+        while prev and prev.type in ("comment", "line_comment", "block_comment", "documentation_comment", "pod"):
+            comment_text = source_bytes[prev.start_byte:prev.end_byte].decode("utf-8")
+            comments.insert(0, comment_text)
+            prev = prev.prev_named_sibling
+
     if not comments:
         return ""
-    
+
     docstring = "\n".join(comments)
     return _clean_comment_markers(docstring)
 
@@ -746,12 +856,21 @@ def _extract_decorators(node, spec: LanguageSpec, source_bytes: bytes) -> list[s
                 decorator_text = source_bytes[child.start_byte:child.end_byte].decode("utf-8")
                 decorators.append(decorator_text.strip())
     else:
-        # Other languages: decorators are preceding siblings
+        # Most languages: decorators are preceding siblings
         prev = node.prev_named_sibling
         while prev and prev.type == spec.decorator_node_type:
             decorator_text = source_bytes[prev.start_byte:prev.end_byte].decode("utf-8")
             decorators.insert(0, decorator_text.strip())
             prev = prev.prev_named_sibling
+
+        # Dart: annotations on classes/mixins/extensions are children of the
+        # declaration node, not preceding siblings.  Fall back to children
+        # when the sibling walk found nothing.
+        if not decorators:
+            for child in node.children:
+                if child.type == spec.decorator_node_type:
+                    decorator_text = source_bytes[child.start_byte:child.end_byte].decode("utf-8")
+                    decorators.append(decorator_text.strip())
 
     return decorators
 
@@ -982,6 +1101,97 @@ def _extract_constant(
             byte_offset=node.start_byte,
             byte_length=node.end_byte - node.start_byte,
             content_hash=c_hash,
+        )
+
+    # WHY: nielsenko Dart grammar uses static_final_declaration for const/final top-level
+    # declarations (e.g., const String appVersion = '1.0.0'; final maxRetries = 3;).
+    # The node is a child of static_final_declaration_list.
+    if node.type == "static_final_declaration" and language == "dart":
+        # Guard: only emit if parent list node has const/final keyword
+        parent_node = node.parent
+        if parent_node and not _has_dart_const_or_final(parent_node, source_bytes):
+            return None
+        for child in node.children:
+            if child.type == "identifier":
+                name = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace")
+                break
+        else:
+            return None
+        # WHY: Dart uses camelCase for constants, skip UPPER_CASE heuristic
+        # Build signature from the const/final keyword through the declaration.
+        # In the nielsenko grammar, the keyword (const/final), optional type, and
+        # static_final_declaration_list are siblings under source_file or class_body.
+        sig_bytes_start = node.start_byte
+        sig_bytes_end = node.end_byte
+        list_node = node.parent
+        if list_node and list_node.type == "static_final_declaration_list":
+            # Walk preceding siblings of the list node to find keyword + type
+            prev = list_node.prev_sibling
+            earliest = list_node.start_byte
+            while prev:
+                prev_type = prev.type
+                prev_text = source_bytes[prev.start_byte:prev.end_byte].decode("utf-8", errors="replace")
+                if prev_type in ("const", "final", "const_builtin", "final_builtin",
+                                 "type_identifier", "built_in_identifier", "void_type") or \
+                   prev_text in ("const", "final"):
+                    earliest = prev.start_byte
+                    prev = prev.prev_sibling
+                else:
+                    break
+            sig_bytes_start = earliest
+            sig_bytes_end = list_node.end_byte
+        sig = source_bytes[sig_bytes_start:sig_bytes_end].decode("utf-8", errors="replace").strip()
+        docstring = _extract_docstring(node, spec, source_bytes)
+        return Symbol(
+            id=make_symbol_id(filename, name, "constant"),
+            file=filename,
+            name=name,
+            qualified_name=name,
+            kind="constant",
+            language=language,
+            signature=sig[:100],
+            docstring=docstring,
+            decorators=[],
+            parent=None,
+            line=node.start_point[0] + 1,
+            end_line=node.end_point[0] + 1,
+            byte_offset=node.start_byte,
+            byte_length=node.end_byte - node.start_byte,
+            content_hash=compute_content_hash(source_bytes[node.start_byte:node.end_byte]),
+        )
+
+    # WHY: Dart top-level constants use initialized_variable_definition
+    # e.g., const String appVersion = '1.0.0'; / final maxRetries = 3;
+    if node.type == "initialized_variable_definition" and language == "dart":
+        # Guard: only emit if parent has const/final keyword
+        parent_node = node.parent
+        if parent_node and not _has_dart_const_or_final(parent_node, source_bytes):
+            return None
+        for child in node.children:
+            if child.type == "identifier":
+                name = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="replace")
+                break
+        else:
+            return None
+        # WHY: Dart uses camelCase for constants, skip UPPER_CASE heuristic
+        sig = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace").strip()
+        docstring = _extract_docstring(node, spec, source_bytes)
+        return Symbol(
+            id=make_symbol_id(filename, name, "constant"),
+            file=filename,
+            name=name,
+            qualified_name=name,
+            kind="constant",
+            language=language,
+            signature=sig[:100],
+            docstring=docstring,
+            decorators=[],
+            parent=None,
+            line=node.start_point[0] + 1,
+            end_line=node.end_point[0] + 1,
+            byte_offset=node.start_byte,
+            byte_length=node.end_byte - node.start_byte,
+            content_hash=compute_content_hash(source_bytes[node.start_byte:node.end_byte]),
         )
 
     # JS/TS/TSX: index `const` declarations as constants.

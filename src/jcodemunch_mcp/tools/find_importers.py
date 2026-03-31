@@ -1,4 +1,8 @@
-"""Find all files that import from a given file path."""
+"""Find all files that import from a given file path.
+
+Supports all indexed languages including Dart. For Dart projects, package: URIs
+are resolved to lib/ paths automatically.
+"""
 
 import time
 from typing import Optional

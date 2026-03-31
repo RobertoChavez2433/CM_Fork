@@ -1,4 +1,8 @@
-"""Get the file-level dependency graph for a repository file."""
+"""Get the file-level dependency graph for a repository file.
+
+Supports all indexed languages including Dart. For Dart projects, package: URIs
+are resolved to lib/ paths automatically.
+"""
 
 import time
 from collections import deque
@@ -71,6 +75,7 @@ def get_dependency_graph(
             that depend on this file), or 'both'.
         depth: Number of hops to traverse (1–3).
         storage_path: Custom storage path.
+        cross_repo: When True, also search other indexed repos for cross-repo dependency edges.
 
     Returns:
         Dict with nodes, edges, per-node neighbor lists, and _meta envelope.

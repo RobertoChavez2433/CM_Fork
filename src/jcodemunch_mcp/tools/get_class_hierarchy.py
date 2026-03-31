@@ -10,10 +10,15 @@ from ._utils import resolve_repo
 
 # Patterns to extract base class / interface names from signatures
 _EXTENDS_RE = re.compile(
-    r'\bextends\s+([\w$][\w$,\s]*?)(?=\s+implements|\s*[{(<]|$)', re.IGNORECASE
+    r'\bextends\s+([\w$][\w$,\s]*?)(?=\s+implements|\s+with\b|\s*[{(<]|$)', re.IGNORECASE
 )
 _IMPLEMENTS_RE = re.compile(
     r'\bimplements\s+([\w$][\w$,\s]*?)(?=\s*[{(<]|$)', re.IGNORECASE
+)
+# WHY: Dart mixins use `with` clause — class Foo extends Bar with Mixin1, Mixin2 {}
+# This is distinct from extends/implements and captures mixin relationships.
+_WITH_RE = re.compile(
+    r'\bwith\s+([\w$][\w$,\s]*?)(?=\s+implements|\s*[{(<]|$)', re.IGNORECASE
 )
 # Python / Ruby style: class Foo(Bar, Baz)
 _PAREN_BASES_RE = re.compile(r'\bclass\s+\w[\w$]*\s*\(([^)]+)\)')
@@ -30,6 +35,11 @@ def _parse_bases(signature: str) -> list[str]:
 
     # implements Foo, Bar
     m = _IMPLEMENTS_RE.search(signature)
+    if m:
+        bases += [n.strip() for n in m.group(1).split(",") if n.strip()]
+
+    # WHY: Dart `with` clause for mixins (R6)
+    m = _WITH_RE.search(signature)
     if m:
         bases += [n.strip() for n in m.group(1).split(",") if n.strip()]
 
@@ -73,8 +83,8 @@ def get_class_hierarchy(
 ) -> dict:
     """Get the full inheritance hierarchy for a class.
 
-    Traverses both upward (ancestors via ``extends``/``implements``) and
-    downward (subclasses / implementors) from the named class.
+    Traverses both upward (ancestors via ``extends``/``implements``/``with``
+    mixins) and downward (subclasses / implementors) from the named class.
 
     Args:
         repo: Repository identifier (owner/repo or just repo name).

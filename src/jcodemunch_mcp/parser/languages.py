@@ -418,32 +418,67 @@ PHP_SPEC = LanguageSpec(
 
 
 # Dart specification
+# WHY: parse_file uses the nielsenko/tree-sitter-dart grammar (better Dart 3.x support).
+# That grammar uses class_declaration for all class forms. Constructors split into
+# constructor_signature (named/factory) and constant_constructor_signature (const).
 DART_SPEC = LanguageSpec(
     ts_language="dart",
     symbol_node_types={
         "function_signature": "function",
-        "class_definition": "class",
+        # WHY: nielsenko grammar uses class_declaration, not class_definition
+        "class_declaration": "class",
         "mixin_declaration": "class",
         "enum_declaration": "type",
         "extension_declaration": "class",
+        # WHY: extension_type_declaration is Dart 3 — extension type Foo(int x) implements int {}
+        "extension_type_declaration": "class",
         "method_signature": "method",
+        "getter_signature": "method",
+        # WHY: setter_signature was missing — needed for full symbol extraction
+        "setter_signature": "method",
         "type_alias": "type",
+        # WHY: constructors (R4) — named/factory constructors use constructor_signature;
+        # const constructors use constant_constructor_signature;
+        # redirecting factory constructors use redirecting_factory_constructor_signature
+        "constructor_signature": "method",
+        "constant_constructor_signature": "method",
+        "redirecting_factory_constructor_signature": "method",
     },
     name_fields={
         "function_signature": "name",
-        "class_definition": "name",
+        "class_declaration": "name",
         "enum_declaration": "name",
         "extension_declaration": "name",
-        # mixin_declaration, method_signature, type_alias: special-cased in extractor
+        "extension_type_declaration": "name",
+        "getter_signature": "name",
+        "setter_signature": "name",
+        "constructor_signature": "name",
+        "constant_constructor_signature": "name",
+        "redirecting_factory_constructor_signature": "name",
+        # WHY: method_signature wraps function_signature/getter_signature — needs name field
+        "method_signature": "name",
+        # WHY: mixin_declaration name is an identifier child (like class_declaration)
+        "mixin_declaration": "name",
     },
     param_fields={
         "function_signature": "parameters",
+        "constructor_signature": "parameters",
+        "constant_constructor_signature": "parameters",
+        "redirecting_factory_constructor_signature": "parameters",
     },
     return_type_fields={},
     docstring_strategy="preceding_comment",
     decorator_node_type="annotation",
-    container_node_types=["class_definition", "mixin_declaration", "extension_declaration"],
-    constant_patterns=[],
+    container_node_types=[
+        "class_declaration",
+        "mixin_declaration",
+        "extension_declaration",
+        "extension_type_declaration",
+    ],
+    # WHY: nielsenko Dart grammar uses static_final_declaration (child of
+    # static_final_declaration_list) for const/final top-level declarations, not
+    # initialized_variable_definition. Both patterns are listed for grammar compatibility.
+    constant_patterns=["initialized_variable_definition", "static_final_declaration"],
     type_patterns=["type_alias", "enum_declaration"],
 )
 
