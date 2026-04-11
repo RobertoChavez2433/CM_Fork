@@ -105,7 +105,7 @@ That means:
 
 It indexes your codebase once using tree-sitter, stores structured symbol metadata plus byte offsets into the original source, and retrieves exact implementations on demand instead of re-reading entire files over and over.
 
-Recent releases have made that retrieval workflow sharper and more useful in real engineering work, with BM25-based symbol search, fuzzy matching, semantic/hybrid search (opt-in, zero mandatory dependencies), query-driven token-budgeted context assembly (`get_ranked_context`), dead code detection (`find_dead_code`), git-diff-to-symbol mapping (`get_changed_symbols`), architectural centrality ranking (`get_symbol_importance`, PageRank), blast-radius depth scoring, context bundles with token budgets, dependency graphs, class hierarchy traversal, multi-symbol bundles, live watch-based reindexing, automatic Claude Code worktree discovery (`watch-claude`), and trusted-folder access controls.
+Recent releases have made that retrieval workflow sharper and more useful in real engineering work, with BM25-based symbol search, fuzzy matching, semantic/hybrid search (opt-in, zero mandatory dependencies), query-driven token-budgeted context assembly (`get_ranked_context`), dead code detection (`find_dead_code`), untested symbol detection (`get_untested_symbols`), git-diff-to-symbol mapping (`get_changed_symbols`), architectural centrality ranking (`get_symbol_importance`, PageRank), blast-radius depth scoring with source snippets, context bundles with token budgets, AST-derived call graphs and call hierarchy traversal, decorator-aware search and filtering, hotspot detection (complexity x churn), dependency cycles and coupling metrics, session-aware routing (`plan_turn`, turn budgets, negative evidence), agent config auditing, complexity-based model routing (Agent Selector), enforcement hooks (PreToolUse/PostToolUse/PreCompact), dependency graphs, class hierarchy traversal, multi-symbol bundles, live watch-based reindexing, automatic Claude Code worktree discovery (`watch-claude`), auto-watch on demand (when `watch: true` in config, the server automatically indexes and watches any repo a tool is called against — ensuring fresh results from the first call), and trusted-folder access controls.
 
 ---
 
@@ -158,6 +158,8 @@ jCodeMunch fixes that by giving them a structured way to:
 * grab a token-budgeted context bundle or ranked context pack for a task
 * fall back to text search when structure alone is not enough
 * detect dead code, trace impact, rank by centrality, and map git diffs to symbols
+* plan the next turn with `plan_turn` — confidence-guided routing before the first read
+* track session state and avoid re-reading files the agent already explored
 
 Agents do not need bigger and bigger context windows.
 
@@ -181,7 +183,7 @@ Send the model the code it needs, not 1,500 lines of collateral damage.
 
 ### Structural queries native tools can't answer
 
-`find_importers` tells you what imports a file. `get_blast_radius` tells you what breaks if you change a symbol, with depth-weighted risk scores. `get_class_hierarchy` traverses inheritance chains. `find_dead_code` finds symbols and files unreachable from any entry point. `get_changed_symbols` maps a git diff to the exact symbols that were added, modified, or removed. `get_symbol_importance` ranks your codebase by architectural centrality using PageRank on the import graph. These are not "faster grep" — they are questions grep cannot answer at all.
+`find_importers` tells you what imports a file. `get_blast_radius` tells you what breaks if you change a symbol, with depth-weighted risk scores and optional source snippets. `get_class_hierarchy` traverses inheritance chains. `get_call_hierarchy` traces callers and callees N levels deep using AST-derived call graphs, with optional LSP-enriched dispatch resolution for interface/trait method calls. `find_dead_code` finds symbols and files unreachable from any entry point. `get_untested_symbols` finds functions with no evidence of test-file reachability — the intersection of import-graph analysis and test-file detection. `get_changed_symbols` maps a git diff to the exact symbols that were added, modified, or removed. `get_symbol_importance` ranks your codebase by architectural centrality using PageRank on the import graph. `get_hotspots` surfaces the riskiest code by combining complexity with git churn. `get_dependency_cycles` detects circular imports. `get_coupling_metrics` measures module coupling and instability. These are not "faster grep" — they are questions grep cannot answer at all.
 
 ### Agent config hygiene
 
@@ -215,6 +217,10 @@ So when the agent wants a symbol, jCodeMunch can fetch the exact source directly
 
 ## Start fast
 
+> **Ubuntu 24.04+ / Debian 12+:** System Python is externally managed (PEP 668).
+> Use `pipx install jcodemunch-mcp` or `uv tool install jcodemunch-mcp` instead
+> of bare `pip install`.
+
 ### Option A: One command (recommended)
 
 ```bash
@@ -222,12 +228,12 @@ pip install jcodemunch-mcp
 jcodemunch-mcp init
 ```
 
-`init` auto-detects your MCP clients (Claude Code, Claude Desktop, Cursor, Windsurf, Continue), writes their config entries, installs the CLAUDE.md prompt policy so your agent actually uses jCodeMunch, optionally indexes your project, and audits your agent config files for token waste. Run `jcodemunch-mcp init --help` for all flags.
+`init` auto-detects your MCP clients (Claude Code, Claude Desktop, Cursor, Windsurf, Continue), writes their config entries, installs the CLAUDE.md prompt policy so your agent actually uses jCodeMunch, optionally installs enforcement hooks (PreToolUse read guard + PostToolUse auto-reindex + PreCompact session snapshot), optionally indexes your project, and audits your agent config files for token waste. Run `jcodemunch-mcp init --help` for all flags.
 
 For non-interactive CI or scripting:
 
 ```bash
-jcodemunch-mcp init --yes --claude-md global --index --audit
+jcodemunch-mcp init --yes --claude-md global --hooks --index --audit
 ```
 
 ### Option B: Manual setup
@@ -237,6 +243,27 @@ jcodemunch-mcp init --yes --claude-md global --index --audit
 ```bash
 pip install jcodemunch-mcp
 ```
+
+> **Want semantic search?** Install the local embedding extra for zero-config
+> semantic search — no API keys, no internet after first download:
+>
+> ```bash
+> pip install "jcodemunch-mcp[local-embed]"  # bundled ONNX encoder (recommended)
+> jcodemunch-mcp download-model              # fetch model (~23 MB, one-time)
+> ```
+>
+> **Want AI-generated summaries?** Install the extra for your provider:
+>
+> ```bash
+> pip install "jcodemunch-mcp[anthropic]"   # Claude
+> pip install "jcodemunch-mcp[gemini]"      # Gemini
+> pip install "jcodemunch-mcp[openai]"      # OpenAI-compatible
+> pip install "jcodemunch-mcp[all]"         # all providers + local embeddings
+> ```
+>
+> Without an extra, summaries fall back to signatures (which still works — you
+> just get shorter descriptions). Run `jcodemunch-mcp config --check` to verify
+> your provider is installed and working.
 
 #### 2. Add it to your MCP client
 
@@ -280,6 +307,25 @@ Use jcodemunch-mcp for code lookup whenever available. Prefer symbol search, out
 ```
 
 > **Note:** `jcodemunch-mcp init` handles steps 2 and 3 automatically. For a comprehensive guide on enforcing these rules through agent hooks and prompt policies, see [AGENT_HOOKS.md](AGENT_HOOKS.md).
+
+---
+
+## Starter Packs
+
+Pre-built indexes for popular frameworks and libraries. Skip the initial indexing step — install a pack and start querying immediately.
+
+```bash
+# List available packs
+jcodemunch-mcp install-pack --list
+
+# Install a free pack
+jcodemunch-mcp install-pack fastapi
+
+# Install a licensed pack
+jcodemunch-mcp install-pack express --license YOUR-KEY
+```
+
+Free packs require no license. Licensed packs require a [jCodeMunch license](https://j.gravelle.us/jCodeMunch/#pricing). Use `--force` to re-download an already-installed pack.
 
 ---
 
