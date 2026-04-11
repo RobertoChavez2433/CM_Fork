@@ -69,8 +69,19 @@ def _extract_call_name(node, source_bytes: bytes) -> Optional[str]:
             return None
 
         ft = first_child.type
-        if ft in ("identifier", "type_identifier"):
+        if ft in ("identifier", "type_identifier", "simple_identifier"):
+            # simple_identifier is Kotlin's name for plain identifiers
             return first_child.text.decode("utf-8", errors="replace")
+        elif ft == "navigation_expression":
+            # Kotlin: obj.method() — navigation_expression contains a navigation_suffix
+            # whose simple_identifier child is the method being called.
+            # Structure: navigation_expression > [simple_identifier (receiver), navigation_suffix > [".", simple_identifier (name)]]
+            for nav_child in first_child.children:
+                if nav_child.type == "navigation_suffix":
+                    for sub in nav_child.children:
+                        if sub.type == "simple_identifier":
+                            return sub.text.decode("utf-8", errors="replace")
+            return None
         elif ft in ("member_expression", "attribute_expression", "attribute", "method_declaration"):
             # For JS/TS: member_expression contains property_identifier for the method name
             # For Python: attribute node contains two identifiers (object and method)
