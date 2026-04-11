@@ -85,3 +85,39 @@ class TestGetDeadCodeV2:
         for sym in result["dead_symbols"]:
             for sig in sym["signals"]:
                 assert sig in valid_signals
+
+    def test_entry_point_decorator_does_not_crash(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        store = tmp_path / "store"
+        store.mkdir()
+
+        (src / "main.py").write_text(
+            "from routes import handler\n\nif __name__ == '__main__':\n    handler()\n"
+        )
+        (src / "routes.py").write_text(
+            "class App:\n"
+            "    def get(self, path):\n"
+            "        def wrap(fn):\n"
+            "            return fn\n"
+            "        return wrap\n\n"
+            "app = App()\n\n"
+            "@app.get('/')\n"
+            "def handler():\n"
+            "    return 'ok'\n"
+        )
+
+        result = index_folder(
+            str(src),
+            use_ai_summaries=False,
+            storage_path=str(store),
+        )
+        assert result["success"] is True
+
+        dead_code = get_dead_code_v2(
+            repo=result["repo"],
+            min_confidence=0.1,
+            storage_path=str(store),
+        )
+        assert "error" not in dead_code
+        assert all(sym["name"] != "handler" for sym in dead_code["dead_symbols"])
