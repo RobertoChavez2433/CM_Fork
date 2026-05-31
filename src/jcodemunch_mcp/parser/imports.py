@@ -529,14 +529,14 @@ def _extract_dart_imports(content: str) -> list[dict]:
             continue
         if specifier not in seen:
             seen.add(specifier)
-            edges.append({"specifier": specifier, "names": []})
+            edges.append({"specifier": specifier, "names": [], "edge_kind": "dart_part"})
 
     # part-of is the reverse edge — this file is part of the parent
     for m in _DART_PART_OF_RE.finditer(content):
         specifier = m.group(1).strip()
         if specifier not in seen:
             seen.add(specifier)
-            edges.append({"specifier": specifier, "names": []})
+            edges.append({"specifier": specifier, "names": [], "edge_kind": "dart_part_of"})
 
     return edges
 
@@ -930,6 +930,15 @@ def _candidates(base: str) -> list[str]:
         for e in _JS_EXTENSIONS:
             cands.append(posixpath.join(base, "index" + e))
     return cands
+
+
+def _looks_like_file_path_specifier(specifier: str) -> bool:
+    """Return true for import specifiers that name a source file directly."""
+    if "\x00" in specifier:
+        return False
+    normalized = specifier.replace("\\", "/")
+    _, ext = posixpath.splitext(normalized)
+    return ext in _ALL_EXTENSIONS
 
 
 # Cache: frozenset(source_files) -> tuple of source root prefixes ("" = repo root).
@@ -1375,6 +1384,17 @@ def resolve_specifier(
             if c in source_files:
                 return c
         return None
+
+    # Dart permits same-directory relative imports without "./", e.g.
+    # `import 'utils.dart';`. Prefer importer-relative resolution for direct
+    # file path specifiers, then let the absolute/package fallbacks below run.
+    if _looks_like_file_path_specifier(specifier):
+        importer_dir = posixpath.dirname(importer_path)
+        joined = posixpath.normpath(posixpath.join(importer_dir, specifier))
+        if joined != specifier:
+            for c in _candidates(joined):
+                if c in source_files:
+                    return c
 
     # PHP PSR-4 namespace resolution (specifiers containing backslashes)
     if psr4_map and "\\" in specifier:

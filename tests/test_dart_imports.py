@@ -69,6 +69,16 @@ class TestDartImportExtraction:
         _, specifiers = dart_edges_and_specifiers
         assert "sample_part.dart" in specifiers
 
+    def test_tags_part_edges(self):
+        edges = extract_imports(
+            "part 'sample_part.dart';\npart of 'sample.dart';\n",
+            "sample_part.dart",
+            "dart",
+        )
+        edge_map = {edge["specifier"]: edge for edge in edges}
+        assert edge_map["sample_part.dart"]["edge_kind"] == "dart_part"
+        assert edge_map["sample.dart"]["edge_kind"] == "dart_part_of"
+
 
 class TestDartPackageResolution:
     """Test resolve_specifier for Dart package: URIs."""
@@ -101,6 +111,30 @@ class TestDartPackageResolution:
             source_files,
         )
         assert result == "lib/features/models/user.dart"
+
+    def test_resolves_same_directory_dart_import(self):
+        source_files = {"lib/features/auth/login.dart", "lib/features/auth/utils.dart"}
+        result = resolve_specifier(
+            "utils.dart",
+            "lib/features/auth/login.dart",
+            source_files,
+        )
+        assert result == "lib/features/auth/utils.dart"
+
+    def test_resolves_same_directory_conditional_dart_imports(self):
+        source_files = {
+            "lib/platform_stub.dart",
+            "lib/platform_io.dart",
+            "lib/main.dart",
+        }
+        assert (
+            resolve_specifier("platform_stub.dart", "lib/main.dart", source_files)
+            == "lib/platform_stub.dart"
+        )
+        assert (
+            resolve_specifier("platform_io.dart", "lib/main.dart", source_files)
+            == "lib/platform_io.dart"
+        )
 
     def test_rejects_path_traversal(self):
         """package: URIs with path traversal must return None."""

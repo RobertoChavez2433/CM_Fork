@@ -173,6 +173,28 @@ class TestGetDependencyCycles:
         result = get_dependency_cycles(repo=repo, storage_path=store)
         assert result["cycle_count"] == len(result["cycles"])
 
+    def test_dart_part_files_do_not_count_as_architectural_cycles(self, tmp_path):
+        src = tmp_path / "src"
+        store = tmp_path / "store"
+        (src / "lib").mkdir(parents=True)
+        store.mkdir()
+
+        (src / "pubspec.yaml").write_text("name: dart_parts\n")
+        (src / "lib" / "main.dart").write_text(
+            "part 'main_part.dart';\n\nclass Main {}\n"
+        )
+        (src / "lib" / "main_part.dart").write_text(
+            "part of 'main.dart';\n\nmixin Traceable {}\n"
+        )
+
+        result = index_folder(str(src), use_ai_summaries=False, storage_path=str(store))
+        assert result["success"] is True
+
+        cycles = get_dependency_cycles(repo=result["repo"], storage_path=str(store))
+        assert "error" not in cycles, cycles.get("error")
+        assert cycles["cycle_count"] == 0
+        assert cycles["cycles"] == []
+
 
 # ---------------------------------------------------------------------------
 # get_coupling_metrics integration tests

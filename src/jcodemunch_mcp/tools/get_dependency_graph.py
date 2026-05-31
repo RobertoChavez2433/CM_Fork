@@ -21,6 +21,7 @@ from .package_registry import extract_root_package_from_specifier
 def _build_adjacency(
     imports: dict, source_files: frozenset, alias_map: Optional[dict] = None,
     psr4_map: Optional[dict] = None,
+    exclude_edge_kinds: Optional[set[str]] = None,
 ) -> dict[str, list[str]]:
     """Build forward adjacency {file: [files_it_imports]} from raw import data.
 
@@ -39,9 +40,12 @@ def _build_adjacency(
     )
 
     adj: dict[str, list[str]] = {}
+    excluded = exclude_edge_kinds or set()
     for src_file, file_imports in imports.items():
         resolved: list[str] = []
         for imp in file_imports:
+            if imp.get("edge_kind") in excluded:
+                continue
             direct = resolve_specifier(imp["specifier"], src_file, source_files, alias_map, psr4_map)
             if not direct or direct == src_file:
                 continue
