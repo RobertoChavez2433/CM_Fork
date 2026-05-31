@@ -21,7 +21,67 @@ from .sqlite_store import SQLiteIndexStore, _VERIFIED_PATHS
 logger = logging.getLogger(__name__)
 
 # Bump this when the index schema changes in an incompatible way.
-INDEX_VERSION = 8
+# v16 (1.98.0): adds `runtime_stack_events(symbol_id, source, severity,
+# count, first_seen, last_seen)` table for Phase 5 stack-frame ingest.
+# Severity ∈ {error, warn, info} per stack frame; lets agents distinguish
+# "this symbol fired in 17 error stacks" from "fired once in INFO logging."
+# Tables 15-vintage upgrade in place via _migrate_v15_to_v16.
+# v15 (1.98.0): adds `runtime_columns(model_name, column_name, source,
+# count, last_seen, first_seen)` table for Phase 4 SQL-log ingest.
+# Tracks which dbt/SQLMesh model columns are actually read in production
+# queries vs. merely declared in the manifest. Tables 14-vintage upgrade
+# in place via _migrate_v14_to_v15; existing runtime_calls/edges/imports
+# rows are preserved.
+# v14 (1.97.0): adds runtime_calls/runtime_edges/runtime_imports/
+# runtime_unmapped/runtime_redaction_log tables for Phase 0+ trace
+# ingestion. Empty until import_runtime_signal runs.
+# v13 (1.96.0): manifest gains `source_roots: list[str]` — the list of
+# git-root-relative subdir prefixes that have been walked into this
+# index. With v1.96 subdir merging, `index ./packages` then `index
+# ./scripts` from one clone coalesce into a single `elastic/kibana`
+# index whose `source_roots` is `["packages", "scripts"]` and whose
+# file paths are git-root-relative.  v12 indexes had file paths
+# relative to the indexed subdir (not the git root); they are
+# detected as old-format on first v1.96 indexing run and discarded
+# in favour of a fresh git-root-rooted walk.
+INDEX_VERSION = 16
+
+
+@dataclass(frozen=True)
+class IndexLoadStatus:
+    """Presence and queryability status for a repository index."""
+
+    repo: str
+    owner: str
+    name: str
+    backend: str
+    index_present: bool
+    loadable: bool
+    status: str
+    load_error: Optional[str] = None
+    hint: Optional[str] = None
+    indexed_at: str = ""
+    symbol_count: Optional[int] = None
+    file_count: Optional[int] = None
+    languages: Optional[dict[str, int]] = None
+    index_version: Optional[int] = None
+    git_head: str = ""
+    display_name: str = ""
+    source_root: str = ""
+
+    def as_fields(self, include_empty: bool = False) -> dict:
+        """Return status fields suitable for tool/listing payloads."""
+        fields = {
+            "index_present": self.index_present,
+            "loadable": self.loadable,
+            "status": self.status,
+            "backend": self.backend,
+        }
+        if include_empty or self.load_error:
+            fields["load_error"] = self.load_error
+        if include_empty or self.hint:
+            fields["hint"] = self.hint
+        return fields
 
 
 @functools.lru_cache(maxsize=16)
@@ -67,6 +127,31 @@ def _get_git_head(repo_path: Path) -> Optional[str]:
     return None
 
 
+def _get_git_branch(repo_path: Path) -> Optional[str]:
+    """Get current branch name for a git repo, or None.
+
+    Returns the symbolic branch name (e.g. "main", "feature/foo").
+    For detached HEAD, returns the commit SHA instead.
+    Returns None for non-git directories.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(repo_path),
+            capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            branch = result.stdout.strip()
+            if branch == "HEAD":
+                # Detached HEAD — use commit SHA as branch identifier
+                return _get_git_head(repo_path)
+            return branch
+    except Exception:
+        logger.debug("Failed to get git branch for %s", repo_path, exc_info=True)
+    return None
+
+
 @dataclass
 class CodeIndex:
     """Index for a repository's source code."""
@@ -82,6 +167,8 @@ class CodeIndex:
     git_head: str = ""           # HEAD commit hash at index time (for git repos)
     file_summaries: dict[str, str] = field(default_factory=dict)  # file_path -> summary
     source_root: str = ""        # Absolute source root for local indexes, empty for remote
+    git_root: str = ""           # Absolute git working tree root when detected (v1.95+); anchor for v1.96 subdir merging
+    source_roots: list[str] = field(default_factory=list)  # v1.96+: git-root-relative subdir prefixes walked into this index ([""] = full git-root walk)
     file_languages: dict[str, str] = field(default_factory=dict)  # file_path -> language
     display_name: str = ""       # User-facing name (for local hashed repo IDs)
     imports: Optional[dict[str, list[dict]]] = None  # file_path -> [{specifier, names}]; None = not indexed yet (pre-v1.3.0)
@@ -92,6 +179,7 @@ class CodeIndex:
     alias_map: dict[str, list[str]] = field(default_factory=dict)  # tsconfig/jsconfig path aliases; auto-loaded from source_root
     psr4_map: dict[str, str] = field(default_factory=dict)  # PHP PSR-4 namespace map from composer.json; auto-loaded from source_root
     package_names: list[str] = field(default_factory=list)    # Package names published by this repo (from manifest files)
+    branch: str = ""                 # Git branch name at index time (empty = base/default branch or non-git)
 
     def __post_init__(self) -> None:
         if not self.display_name:
@@ -286,6 +374,13 @@ class IndexStore:
             return
         for db_file in self.base_path.glob("*.db"):
             self._sqlite.checkpoint_db(db_file)
+
+    def cleanup_orphan_indexes(self) -> int:
+        """Delete indexes whose source_root no longer exists on disk.
+
+        Delegates to SQLiteIndexStore.cleanup_orphan_indexes().
+        """
+        return self._sqlite.cleanup_orphan_indexes()
 
     def _safe_repo_component(self, value: str, field_name: str) -> str:
         """Validate and sanitize owner/name components used in on-disk cache paths.
@@ -486,6 +581,8 @@ class IndexStore:
         file_blob_shas: Optional[dict[str, str]] = None,
         file_mtimes: Optional[dict[str, int]] = None,
         package_names: Optional[list[str]] = None,
+        git_root: str = "",
+        source_roots: Optional[list[str]] = None,
     ) -> "CodeIndex":
         """Save index via SQLite backend."""
         # Validate owner/name for path separators (before any slug computation)
@@ -515,7 +612,8 @@ class IndexStore:
             file_languages=merged_file_languages, display_name=display_name,
             imports=imports, context_metadata=context_metadata,
             file_blob_shas=file_blob_shas, file_mtimes=file_mtimes,
-            package_names=package_names,
+            package_names=package_names, git_root=git_root,
+            source_roots=source_roots,
         )
 
         # Clean up any legacy JSON now that data is safely in SQLite.
@@ -535,21 +633,68 @@ class IndexStore:
         """Return True if an index exists (SQLite or JSON)."""
         return self._sqlite.has_index(owner, name) or self._index_path(owner, name).exists()
 
-    def load_index(self, owner: str, name: str) -> Optional[CodeIndex]:
-        """Load index from storage. Prefers SQLite, auto-migrates from JSON."""
+    def inspect_index(self, owner: str, name: str, branch: str = "") -> IndexLoadStatus:
+        """Return index presence/loadability without changing load_index's contract."""
+        sqlite_status = self._sqlite.inspect_index(owner, name, branch=branch)
+        if sqlite_status.loadable:
+            return sqlite_status
+
+        if not branch:
+            index_path = self._index_path(owner, name)
+            if index_path.exists():
+                data = _load_index_json_cached(str(index_path), index_path.stat().st_mtime_ns)
+                if data:
+                    return IndexLoadStatus(
+                        repo=data.get("repo", f"{owner}/{name}"),
+                        owner=owner,
+                        name=name,
+                        backend="json",
+                        index_present=True,
+                        loadable=True,
+                        status="loadable",
+                        indexed_at=data.get("indexed_at", ""),
+                        symbol_count=len(data.get("symbols", [])),
+                        file_count=len(data.get("source_files", [])),
+                        languages=data.get("languages", {}),
+                        index_version=data.get("index_version"),
+                        git_head=data.get("git_head", ""),
+                        display_name=data.get("display_name", ""),
+                        source_root=data.get("source_root", ""),
+                    )
+                return IndexLoadStatus(
+                    repo=f"{owner}/{name}",
+                    owner=owner,
+                    name=name,
+                    backend="json",
+                    index_present=True,
+                    loadable=False,
+                    status="json_invalid",
+                    load_error="json_invalid",
+                    hint="Re-index this repository to rebuild the unreadable JSON index.",
+                )
+
+        return sqlite_status
+
+    def load_index(self, owner: str, name: str, branch: str = "") -> Optional[CodeIndex]:
+        """Load index from storage. Prefers SQLite, auto-migrates from JSON.
+
+        When branch is non-empty and a branch delta exists, the base index
+        is composed with the delta to produce a branch-specific view.
+        """
         # Try SQLite first
-        result = self._sqlite.load_index(owner, name)
+        result = self._sqlite.load_index(owner, name, branch=branch)
         if result is not None:
             return result
 
-        # Try auto-migration from JSON
-        index_path = self._index_path(owner, name)
-        if index_path.exists():
-            logger.info("Auto-migrating %s/%s from JSON to SQLite", owner, name)
-            result = self._sqlite.migrate_from_json(index_path, owner, name)
-            if result is not None:
-                _invalidate_index_cache()
-                return result
+        # Try auto-migration from JSON (no branch support for legacy JSON)
+        if not branch:
+            index_path = self._index_path(owner, name)
+            if index_path.exists():
+                logger.info("Auto-migrating %s/%s from JSON to SQLite", owner, name)
+                result = self._sqlite.migrate_from_json(index_path, owner, name)
+                if result is not None:
+                    _invalidate_index_cache()
+                    return result
 
         return None
 
@@ -658,6 +803,18 @@ class IndexStore:
             file_mtimes=file_mtimes,
         )
 
+    def save_branch_delta(self, owner: str, name: str, branch: str, **kwargs) -> None:
+        """Save a branch delta layer. Delegates to SQLite backend."""
+        return self._sqlite.save_branch_delta(owner, name, branch, **kwargs)
+
+    def list_branches(self, owner: str, name: str) -> list[dict]:
+        """List indexed branches for a repo. Delegates to SQLite backend."""
+        return self._sqlite.list_branches(owner, name)
+
+    def delete_branch_delta(self, owner: str, name: str, branch: str) -> bool:
+        """Delete a branch delta. Delegates to SQLite backend."""
+        return self._sqlite.delete_branch_delta(owner, name, branch)
+
     def _languages_from_symbols(self, symbols: list[dict]) -> dict[str, int]:
         """Compute language->file_count from serialized symbols."""
         return self._languages_from_file_languages(self._file_languages_from_symbols(symbols))
@@ -681,9 +838,15 @@ class IndexStore:
             "file_count": file_count,
             "languages": data.get("languages", {}),
             "index_version": data.get("index_version", 1),
+            "index_present": True,
+            "loadable": True,
+            "status": "loadable",
+            "backend": "json",
         }
         if data.get("git_head"):
             repo_entry["git_head"] = data["git_head"]
+        if data.get("git_root"):
+            repo_entry["git_root"] = data["git_root"]
         if data.get("display_name"):
             repo_entry["display_name"] = data["display_name"]
         if data.get("source_root"):
@@ -693,22 +856,61 @@ class IndexStore:
                 repo_entry["source_root"] = remap(data["source_root"], _pairs if _pairs is not None else parse_path_map())
         return repo_entry
 
+    def _try_json_fallback(
+        self,
+        slug: str,
+        _pairs,
+        json_files_to_migrate: list[Path],
+    ) -> Optional[dict]:
+        """Return a legacy JSON listing entry when SQLite is unloadable."""
+        json_path = self.base_path / f"{slug}.json"
+        if not json_path.exists():
+            return None
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entry = self._repo_entry_from_data(data, _pairs)
+            if entry:
+                json_files_to_migrate.append(json_path)
+            return entry
+        except Exception:
+            return None
+
     def list_repos(self) -> list[dict]:
         """List all indexed repositories (SQLite + legacy JSON)."""
         repos = []
         seen_slugs: set[str] = set()
+        json_files_to_migrate: list[Path] = []
         _pairs = parse_path_map()
 
         # Pass 1: SQLite databases
+        from .sqlite_store import _NON_REPO_DB_FILES
         for db_file in self.base_path.glob("*.db"):
+            if db_file.name in _NON_REPO_DB_FILES:
+                continue
             slug = db_file.stem
             seen_slugs.add(slug)
             try:
                 entry = self._sqlite._list_repo_from_db(db_file, _pairs)
+                if entry and entry.get("loadable") is False:
+                    if json_entry := self._try_json_fallback(slug, _pairs, json_files_to_migrate):
+                        repos.append(json_entry)
+                        continue
                 if entry:
                     repos.append(entry)
             except Exception:
                 logger.debug("Skipping corrupted DB: %s", db_file, exc_info=True)
+                parts = slug.split("-", 1)
+                owner, name = parts if len(parts) == 2 else ("local", slug)
+                status = self._sqlite.inspect_index(owner, name)
+                entry = {
+                    "repo": status.repo,
+                    **status.as_fields(include_empty=True),
+                }
+                if json_entry := self._try_json_fallback(slug, _pairs, json_files_to_migrate):
+                    repos.append(json_entry)
+                    continue
+                repos.append(entry)
 
         # Pass 2: legacy JSON — eagerly migrate to SQLite so that every
         # repo is in the canonical format before any tool can interact with it.
@@ -719,8 +921,6 @@ class IndexStore:
         if not any(self.base_path.glob("*.json")):
             repos.sort(key=lambda r: r["repo"])
             return repos
-
-        json_files_to_migrate: list[Path] = []
 
         for meta_file in self.base_path.glob("*.meta.json"):
             slug = meta_file.name.removesuffix(".meta.json")
@@ -763,8 +963,8 @@ class IndexStore:
             if len(parts) != 2:
                 continue
             owner, name = parts
-            if self._sqlite.has_index(owner, name):
-                continue  # already migrated
+            if self._sqlite.inspect_index(owner, name).loadable:
+                continue  # already migrated and loadable
             try:
                 logger.info("Eager-migrating %s from JSON to SQLite", json_path)
                 self._sqlite.migrate_from_json(json_path, owner, name)
@@ -777,7 +977,7 @@ class IndexStore:
         repos.sort(key=lambda repo: repo["repo"])
         return repos
 
-    def delete_index(self, owner: str, name: str) -> bool:
+    def delete_index(self, owner: str, name: str, force: bool = False) -> bool:
         """Delete an index (SQLite DB + sidecars + content dir).
 
         Legacy .json index files are only deleted when a SQLite .db already
@@ -785,6 +985,13 @@ class IndexStore:
         *only* copy of the data, deleting it would silently discard user data
         with no backup.  In that case we preserve the JSON — it will be
         replaced automatically on the next index_folder / save_index call.
+
+        Args:
+            owner: Repository owner.
+            name: Repository name.
+            force: When True, delete the JSON even if it is the sole copy.
+                Use this from invalidate_cache (explicit user action) to ensure
+                the index is fully cleared including any legacy JSON files.
         """
         db_existed = self._sqlite.has_index(owner, name)
         deleted = self._sqlite.delete_index(owner, name)
@@ -794,8 +1001,9 @@ class IndexStore:
         lock_path = self._lock_path(owner, name)
 
         if index_path.exists():
-            if db_existed:
-                # Data was already in SQLite; JSON is a redundant legacy file.
+            if db_existed or force:
+                # Data was already in SQLite (or caller explicitly requests full
+                # wipe); JSON is redundant or force-deleted.
                 index_path.unlink()
                 deleted = True
             else:

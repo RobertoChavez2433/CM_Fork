@@ -2,6 +2,41 @@
 
 Common issues and their solutions.
 
+## Hooks Silently Fail on macOS / Linux ("command not found: jcodemunch-mcp")
+
+**Symptom:** You ran `jcodemunch-mcp init --hooks`, hooks appear in
+`~/.claude/settings.json`, but they never fire — or you see
+`/bin/sh: jcodemunch-mcp: command not found` in Claude Code logs.
+
+**Cause:** Claude Code spawns hooks via `/bin/sh`, **not** your interactive
+shell (zsh / bash). `/bin/sh` uses a minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`)
+and does **not** inherit your shell's PATH additions. So if `jcodemunch-mcp`
+lives in `~/.local/bin` (pip `--user`), `~/Library/Python/3.x/bin` (macOS
+framework Python), or a pipx-managed venv, the subshell can't find it even
+though `which jcodemunch-mcp` works fine in your terminal.
+
+**Fix (v1.80.5+):** `init --hooks` now writes the resolved absolute path
+automatically. Just re-run:
+
+```bash
+jcodemunch-mcp init --hooks
+```
+
+It detects the legacy bare-name entries and migrates them. The new commands
+in `~/.claude/settings.json` will look like:
+
+```json
+{"type": "command", "command": "/Users/you/.local/bin/jcodemunch-mcp hook-posttooluse"}
+```
+
+**Manual fix (older versions):** Replace every `jcodemunch-mcp` in
+`~/.claude/settings.json` hook commands with the output of `which jcodemunch-mcp`.
+Quote the path if it contains spaces.
+
+> Credit: reported by a customer running pip `--user` on macOS with zsh.
+
+---
+
 ## "No source files found" / Empty Index
 
 **Symptom:** `index_folder` completes but reports 0 files indexed.
@@ -129,6 +164,60 @@ indexing) which doesn't depend on local paths.
 
 ---
 
+## Windows: server drops mid-session, then `{"error":"Not connected"}` on every call
+
+**Symptom:** On Windows, jCodeMunch connects and works for a burst of calls
+(resolve/index/search), then every subsequent tool call in the same session
+returns `{"error":"Not connected"}`. It can also fail right at the start during
+a reindex. The client log shows a line like:
+
+```
+OPENSSL_Uplink(0000....,08): no OPENSSL_Applink
+connection:transport_closed
+```
+
+(and often, separately, `invalid peer certificate: UnknownIssuer` when uvx
+re-resolves dependencies).
+
+**Cause:** `OPENSSL_Uplink: no OPENSSL_Applink` is a fatal Windows OpenSSL fault
+that hard-aborts the process. It is a native abort, not a Python exception, so
+jCodeMunch cannot catch it — once it fires the server is gone and every later
+call hits a dead transport. It is an environment issue, not a jCodeMunch bug: a
+second OpenSSL is loaded into the process (almost always a corporate
+TLS-inspection / endpoint-security agent such as Zscaler, Netskope, or Cisco
+Umbrella) and it aborts when an outbound HTTPS call routes through it. The
+companion `UnknownIssuer` cert error on the same machine is the giveaway.
+jCodeMunch's own TLS uses Python's bundled `_ssl`, which never needs applink;
+the faulting library is the injected one.
+
+**Fix:** Stop jCodeMunch from making the one background HTTPS call it makes
+during a session — the opt-out savings telemetry. Set `JCODEMUNCH_SHARE_SAVINGS=0`
+in the server's environment. In a Cursor / Claude Desktop MCP config:
+
+```json
+{
+  "command": "uvx",
+  "args": ["jcodemunch-mcp"],
+  "env": { "JCODEMUNCH_SHARE_SAVINGS": "0" }
+}
+```
+
+If you have an AI-summary provider key set, also add
+`"JCODEMUNCH_USE_AI_SUMMARIES": "0"`. With no outbound call, the injected
+OpenSSL is never exercised and the aborts stop.
+
+Additional hardening on locked-down boxes:
+1. Install into a venv and point your client at the resolved
+   `jcodemunch-mcp.exe` instead of `uvx`, so each launch doesn't re-resolve
+   dependencies over the failing TLS path. If you stay on `uvx`, add
+   `--native-tls` so it uses the Windows trust store.
+2. If aborts continue with telemetry disabled, the conflicting OpenSSL is being
+   triggered by something else in your environment. Find the stray library with
+   `where libcrypto-3-x64.dll` and `where libssl-3-x64.dll`, and confirm whether
+   a security agent is doing TLS inspection.
+
+---
+
 ## HTTP Transport "Connection Refused"
 
 **Symptom:** `--transport sse` or `--transport streamable-http` fails with
@@ -154,6 +243,26 @@ Then restart with `--transport sse` or `--transport streamable-http`.
 ```
 Authorization: Bearer <your-JCODEMUNCH_HTTP_TOKEN-value>
 ```
+
+---
+
+## Retrieval feels slow
+
+**Symptom:** Tool calls take longer than expected.
+
+**Diagnose:** `analyze_perf { "window": "session" }` returns per-tool p50/p95/max latency from the in-memory ring (always tracked). For trend analysis across days, set `perf_telemetry_enabled: true` in `config.jsonc` and pass `window=1h|24h|7d|all`. The result includes `slowest_by_p95` and `cache.coldest_by_tool` to identify hot spots.
+
+---
+
+## Search confidence dropped without code changes
+
+**Symptom:** `_meta.confidence` on `search_symbols` is suddenly low; agents report they can't find familiar code.
+
+**Diagnose, in order:**
+1. **Index drift** — check `_meta.freshness.repo_is_stale` on a recent search. `true` means the index SHA differs from the live `git rev-parse HEAD`. Re-run `index_folder`.
+2. **Per-symbol staleness** — if individual results carry `_freshness: "edited_uncommitted"`, the file was edited since indexing. Either re-index or call `register_edit` on the changed paths.
+3. **Embedding drift** (semantic mode) — if you use Gemini/OpenAI/sentence-transformers, the provider may have shifted weights silently. Run `check_embedding_drift`. If `alarm: true`, run `embed_repo(force=true)` and `check_embedding_drift(force=true)` to re-pin the canary.
+4. **Tuned weights gone stale** — if `~/.code-index/tuning.jsonc` exists from a previous workload that no longer matches the codebase, delete the relevant repo entry or re-run `tune_weights`.
 
 ---
 

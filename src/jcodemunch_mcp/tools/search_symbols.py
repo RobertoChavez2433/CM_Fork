@@ -9,7 +9,7 @@ from typing import Optional
 
 from ..storage import IndexStore, CodeIndex, record_savings, estimate_savings, cost_avoided
 from ..parser.imports import resolve_specifier
-from ._utils import resolve_repo, resolve_fqn
+from ._utils import resolve_repo, resolve_fqn, index_status_to_tool_error
 
 BYTES_PER_TOKEN = 4
 
@@ -92,13 +92,99 @@ def result_cache_invalidate_repo(repo_key: str) -> int:
     return evicted
 
 
+# ---------------------------------------------------------------------------
+# Abbreviation map: bidirectional code abbreviation <-> full form.
+# Built once at import time.
+# ---------------------------------------------------------------------------
+_ABBREV_MAP: dict[str, list[str]] = {
+    "db": ["database"], "auth": ["authentication", "authorization"],
+    "config": ["configuration"], "ctx": ["context"], "env": ["environment"],
+    "err": ["error"], "exec": ["execute", "execution"],
+    "fn": ["function"], "func": ["function"],
+    "impl": ["implementation", "implement"], "init": ["initialize", "initialization"],
+    "iter": ["iterator", "iterate"], "len": ["length"], "lib": ["library"],
+    "max": ["maximum"], "mem": ["memory"], "min": ["minimum"],
+    "msg": ["message"], "num": ["number"], "obj": ["object"],
+    "param": ["parameter"], "params": ["parameters"], "pkg": ["package"],
+    "prev": ["previous"], "proc": ["process", "procedure"],
+    "prop": ["property"], "props": ["properties"],
+    "ref": ["reference"], "refs": ["references"], "repo": ["repository"],
+    "req": ["request"], "res": ["response", "result"], "ret": ["return"],
+    "src": ["source"], "str": ["string"],
+    "sync": ["synchronize", "synchronous"], "sys": ["system"],
+    "temp": ["temporary"], "tmp": ["temporary"],
+    "val": ["value"], "var": ["variable"], "vars": ["variables"],
+    # Reverse mappings
+    "database": ["db"], "authentication": ["auth"], "authorization": ["auth"],
+    "configuration": ["config"], "context": ["ctx"], "environment": ["env"],
+    "error": ["err"], "execute": ["exec"], "function": ["func", "fn"],
+    "initialize": ["init"], "initialization": ["init"],
+    "iterator": ["iter"], "message": ["msg"],
+    "parameter": ["param"], "parameters": ["params"],
+    "repository": ["repo"], "request": ["req"], "response": ["res"],
+    "temporary": ["temp", "tmp"], "variable": ["var"], "variables": ["vars"],
+}
+
+# Stemming rules: (suffix, replacement, min_base_length)
+# Ordered longest-first; doubled-consonant rules before single.
+_STEM_RULES: list[tuple[str, str, int]] = [
+    ("ation", "", 3), ("izing", "ize", 3), ("ating", "ate", 3),
+    ("nning", "n", 2), ("tting", "t", 2), ("pping", "p", 2),
+    ("gging", "g", 2), ("bbing", "b", 2), ("dding", "d", 2),
+    ("mming", "m", 2), ("lling", "l", 2),
+    ("sses", "ss", 2), ("ness", "", 3), ("ment", "", 3), ("tion", "", 3),
+    ("ized", "ize", 3), ("ling", "le", 3), ("ring", "r", 3),
+    ("ning", "n", 3), ("ting", "t", 3), ("ping", "p", 3),
+    ("bing", "b", 2), ("ding", "d", 3), ("ging", "g", 3),
+    ("king", "k", 3), ("ming", "m", 3),
+    ("lled", "ll", 3), ("nned", "n", 3), ("tted", "t", 3),
+    ("pped", "p", 3), ("gged", "g", 3), ("bbed", "b", 3), ("dded", "d", 3),
+    ("ing", "", 3), ("ies", "y", 3),
+    ("ed", "", 3), ("er", "", 3), ("ly", "", 3), ("es", "", 4),
+]
+
+
+def _stem(word: str) -> str:
+    """Lightweight Porter-style suffix stripping for code identifiers."""
+    w = word.lower()
+    if len(w) < 5:
+        return w
+    for suffix, replacement, min_base in _STEM_RULES:
+        if w.endswith(suffix):
+            base = w[:-len(suffix)]
+            if len(base) >= min_base:
+                return base + replacement
+    # Strip trailing 's' if result is 4+ chars and doesn't end in 's'
+    if w.endswith("s") and len(w) >= 5 and w[-2] != "s":
+        return w[:-1]
+    return w
+
+
 def _tokenize(text: str) -> list[str]:
-    """Split camelCase / snake_case text into lowercase tokens."""
+    """Split camelCase / snake_case text into tokens with stemming and
+    abbreviation expansion for richer BM25 matching."""
     if not text:
         return []
-    # Insert separator before each uppercase letter that follows a lowercase letter
     text = _CAMEL_RE.sub(r"\1_\2", text)
-    return [t.lower() for t in _TOKEN_RE.findall(text)]
+    raw_tokens = [t.lower() for t in _TOKEN_RE.findall(text)]
+
+    result = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        result.append(tok)
+        seen.add(tok)
+        # Stemmed form
+        stemmed = _stem(tok)
+        if stemmed != tok and stemmed not in seen:
+            result.append(stemmed)
+            seen.add(stemmed)
+        # Abbreviation expansion (canonical forms, not stemmed)
+        for key in (tok, stemmed) if stemmed != tok else (tok,):
+            for exp in _ABBREV_MAP.get(key, ()):
+                if exp not in seen:
+                    result.append(exp)
+                    seen.add(exp)
+    return result
 
 
 def _sym_tokens(sym: dict) -> list[str]:
@@ -180,7 +266,7 @@ def _compute_centrality(
     return {f: math.log(1 + c) * _CENTRALITY_WEIGHT for f, c in counts.items()}
 
 
-def _identity_score(sym: dict, query_joined: str) -> float:
+def _identity_score(sym: dict, query_joined: str, raw_query: str = "") -> float:
     """Identity channel: exact or prefix match on symbol name/ID.
 
     Returns a high score for exact matches and a decreasing score for
@@ -193,29 +279,38 @@ def _identity_score(sym: dict, query_joined: str) -> float:
       - ID contains query segment → 20.0
       - No match                  →  0.0
     """
-    if not query_joined:
+    raw_lower = raw_query.lower() if raw_query else ""
+    if not raw_lower and not query_joined:
         return 0.0
     name_lower = sym.get("name", "").lower()
     sym_id_lower = sym.get("id", "").lower()
 
-    # Exact match on name or ID
+    # Raw query preserves snake_case/camelCase for exact matches.
+    if raw_lower and (raw_lower == name_lower or raw_lower == sym_id_lower):
+        return 50.0
+
+    # Tokenized fallback preserves previous semantics for callers that only have terms.
     if query_joined == name_lower or query_joined == sym_id_lower:
         return 50.0
 
     # Prefix match on name (e.g. query "get_sym" matches "get_symbol_source")
-    if name_lower.startswith(query_joined):
+    if query_joined and name_lower.startswith(query_joined):
+        return 30.0
+    if raw_lower and name_lower.startswith(raw_lower):
         return 30.0
 
     # Qualified ID segment match (e.g. query "storage.indexstore" matches
     # "src/storage/index_store.py::IndexStore")
-    if query_joined in sym_id_lower:
+    if query_joined and query_joined in sym_id_lower:
+        return 20.0
+    if raw_lower and raw_lower in sym_id_lower:
         return 20.0
 
     return 0.0
 
 
 def _bm25_score(sym: dict, query_terms: list[str], idf: dict[str, float], avgdl: float,
-                centrality: Optional[dict] = None) -> float:
+                centrality: Optional[dict] = None, raw_query: str = "") -> float:
     """BM25 score for a single symbol.
 
     Uses pre-cached _tf and _dl from _sym_tokens() to avoid rebuilding
@@ -227,7 +322,7 @@ def _bm25_score(sym: dict, query_terms: list[str], idf: dict[str, float], avgdl:
 
     # Identity channel: exact/prefix match on symbol name or ID
     query_joined = " ".join(query_terms)
-    score: float = _identity_score(sym, query_joined)
+    score: float = _identity_score(sym, query_joined, raw_query)
 
     K = _BM25_K1 * (1 - _BM25_B + _BM25_B * dl / max(avgdl, 1.0))
     for term in set(query_terms):
@@ -245,7 +340,7 @@ def _bm25_score(sym: dict, query_terms: list[str], idf: dict[str, float], avgdl:
     return score
 
 
-def _bm25_breakdown(sym: dict, query_terms: list[str], idf: dict[str, float], avgdl: float) -> dict:
+def _bm25_breakdown(sym: dict, query_terms: list[str], idf: dict[str, float], avgdl: float, raw_query: str = "") -> dict:
     """Per-field BM25 contribution breakdown (for debug mode).
 
     Uses cached _dl from _sym_tokens() for K computation but re-tokenizes
@@ -276,7 +371,7 @@ def _bm25_breakdown(sym: dict, query_terms: list[str], idf: dict[str, float], av
                 field_score += idf[term] * (tf * (_BM25_K1 + 1)) / (tf + K)
         out[fname] = round(field_score, 3)
     query_joined = " ".join(query_terms)
-    identity = _identity_score(sym, query_joined)
+    identity = _identity_score(sym, query_joined, raw_query)
     out["identity"] = identity
     if identity >= 50.0:
         out["identity_type"] = "exact"
@@ -328,6 +423,24 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+def _materialize_full_entry(entry: dict, index, store, owner: str, name: str) -> None:
+    """Inline source/docstring/end_line and update byte_length to reflect full content.
+
+    Mutates entry in place. Called before token-budget packing so the packer sees
+    real byte sizes rather than the pre-materialization signature-only skeleton.
+    Without this, full + token_budget can overshoot the budget by 5-20x (§1.2).
+    """
+    sym = index._get_symbol_raw(entry["id"])
+    if not sym:
+        return
+    source = store.get_symbol_content(owner, name, entry["id"], _index=index) or ""
+    docstring = sym.get("docstring", "") or ""
+    entry["end_line"] = sym.get("end_line", entry["line"])
+    entry["docstring"] = docstring
+    entry["source"] = source
+    entry["byte_length"] = (sym.get("byte_length", 0) or 0) + len(docstring.encode("utf-8")) + len(source.encode("utf-8"))
+
+
 def search_symbols(
     repo: str,
     query: str,
@@ -337,7 +450,7 @@ def search_symbols(
     decorator: Optional[str] = None,
     max_results: int = 10,
     token_budget: Optional[int] = None,
-    detail_level: str = "standard",
+    detail_level: str = "auto",
     debug: bool = False,
     fuzzy: bool = False,
     fuzzy_threshold: float = 0.4,
@@ -362,9 +475,14 @@ def search_symbols(
         max_results: Maximum results to return (ignored when token_budget is set).
         token_budget: Maximum tokens to consume. Results are greedily packed by
             score until the budget is exhausted. Overrides max_results.
-        detail_level: Controls result verbosity. "compact" returns id/name/kind/file/line
-            only (~15 tokens each, ideal for discovery). "standard" returns signatures
-            and summaries (default). "full" inlines source code, docstring, and end_line.
+        detail_level: Controls result verbosity.
+            "auto" (default) picks "compact" for broad discovery (no token_budget,
+            no debug, max_results >= 5) and "standard" otherwise. Explicitly-passed
+            values are always honored.
+            "compact" returns id/name/kind/file/line only (~15 tokens each, ideal
+            for discovery).
+            "standard" returns signatures and summaries.
+            "full" inlines source code, docstring, and end_line.
         debug: When True, include per-field score breakdown in each result.
         fuzzy: Enable fuzzy matching. When True (or when BM25 confidence is low),
             uses trigram overlap + edit distance as fallback. Fuzzy results carry
@@ -394,8 +512,8 @@ def search_symbols(
     Returns:
         Dict with search results and _meta envelope.
     """
-    if detail_level not in ("compact", "standard", "full"):
-        return {"error": f"Invalid detail_level '{detail_level}'. Must be 'compact', 'standard', or 'full'."}
+    if detail_level not in ("auto", "compact", "standard", "full"):
+        return {"error": f"Invalid detail_level '{detail_level}'. Must be 'auto', 'compact', 'standard', or 'full'."}
 
     if sort_by not in ("relevance", "centrality", "combined"):
         return {"error": f"Invalid sort_by '{sort_by}'. Must be 'relevance', 'centrality', or 'combined'."}
@@ -413,17 +531,34 @@ def search_symbols(
     start = time.perf_counter()
     max_results = max(1, min(max_results, 100))
 
+    # §1.1: Resolve "auto" to a concrete level BEFORE cache_key build so cache
+    # keys reflect what we'll actually materialize. Explicit values pass through.
+    if detail_level == "auto":
+        if token_budget is None and not debug and max_results >= 5:
+            detail_level = "compact"
+        else:
+            detail_level = "standard"
+
     try:
         owner, name = resolve_repo(repo, storage_path)
     except ValueError as e:
         return {"error": str(e)}
+
+    # v1.79.0 — apply learned per-repo semantic_weight override when the
+    # caller used the default. Treats 0.5 (the function default) as
+    # "unspecified"; explicit non-default values always win.
+    if (semantic or fusion) and semantic_weight == 0.5:
+        from ..retrieval.tuning import get_semantic_weight as _get_tuned_sw
+        semantic_weight = _get_tuned_sw(
+            f"{owner}/{name}", explicit=None, base_path=storage_path
+        )
 
     # Load index
     store = IndexStore(base_path=storage_path)
     index = store.load_index(owner, name)
 
     if not index:
-        return {"error": f"Repository not indexed: {owner}/{name}"}
+        return index_status_to_tool_error(store.inspect_index(owner, name))
 
     # Feature 5: Search result cache
     # Skip cache for debug/semantic modes (these need fresh data)
@@ -602,7 +737,7 @@ def search_symbols(
             if decorator and not any(decorator.lower() in d.lower() for d in (sym.get("decorators") or [])):
                 continue
 
-        score = _bm25_score(sym, query_terms, idf, avgdl, centrality)
+        score = _bm25_score(sym, query_terms, idf, avgdl, centrality, raw_query=query)
         if score <= 0:
             continue
 
@@ -643,7 +778,7 @@ def search_symbols(
             entry["decorators"] = decs
         if debug:
             entry["score"] = round(score, 3)
-            entry["score_breakdown"] = _bm25_breakdown(sym, query_terms, idf, avgdl)
+            entry["score_breakdown"] = _bm25_breakdown(sym, query_terms, idf, avgdl, raw_query=query)
 
         # Bounded heap: O(N log K) instead of O(N log N)
         if len(heap) < effective_limit:
@@ -654,6 +789,13 @@ def search_symbols(
     # Extract results sorted by score descending
     scored_results = [entry for _, _, entry in sorted(heap, key=lambda x: x[0], reverse=True)]
     heap_count = len(scored_results)  # save before budget packing
+
+    # §1.2: Materialize full-detail payload BEFORE packing so byte_length reflects
+    # what will actually be returned. Prior to this fix, the packer saw the pre-full
+    # skeleton size and the token_budget could overshoot by 5-20x.
+    if detail_level == "full":
+        for entry in scored_results:
+            _materialize_full_entry(entry, index, store, owner, name)
 
     budget_truncated = False
     if token_budget is not None:
@@ -735,17 +877,9 @@ def search_symbols(
             entry["edit_distance"] = ed
             if debug:
                 entry["score"] = 0.0
+            if detail_level == "full":
+                _materialize_full_entry(entry, index, store, owner, name)
             scored_results.append(entry)
-
-    # Full detail: inline source, docstring, end_line for each result
-    if detail_level == "full":
-        for entry in scored_results:
-            sym = index._get_symbol_raw(entry["id"])
-            if sym:
-                source = store.get_symbol_content(owner, name, entry["id"], _index=index)
-                entry["end_line"] = sym.get("end_line", entry["line"])
-                entry["docstring"] = sym.get("docstring", "")
-                entry["source"] = source or ""
 
     # Token savings: files containing matches vs symbol byte_lengths of results
     raw_bytes = 0
@@ -815,6 +949,39 @@ def search_symbols(
         "results": scored_results,
         "_meta": meta,
     }
+    from ..retrieval.confidence import attach_confidence as _attach_confidence
+    from ..retrieval.confidence import extract_ledger_features as _ledger_feats
+    from ..retrieval.freshness import FreshnessProbe as _FreshnessProbe
+    from ..storage.token_tracker import record_ranking_event as _record_ranking_event
+    _probe = _FreshnessProbe(
+        source_root=getattr(index, "source_root", "") or None,
+        indexed_at=getattr(index, "indexed_at", ""),
+        index_sha=getattr(index, "git_head", None),
+        file_mtimes=getattr(index, "file_mtimes", None),
+    )
+    _probe.annotate(scored_results)
+    meta["freshness"] = _probe.summary(scored_results)
+    # Phase 2: runtime confidence — zero-cost no-op when no traces ingested.
+    from ..runtime.confidence import attach_runtime_confidence as _attach_runtime
+    _runtime_summary = _attach_runtime(
+        scored_results,
+        str(store._sqlite._db_path(owner, name)),
+        id_field="id",
+    )
+    if _runtime_summary:
+        meta["runtime_freshness"] = _runtime_summary
+    _attach_confidence(result, scored_results, is_stale=_probe.repo_is_stale)
+    _feat = _ledger_feats(scored_results)
+    _record_ranking_event(
+        tool="search_symbols",
+        repo=f"{owner}/{name}",
+        query=query,
+        returned_ids=[r.get("id", "") for r in scored_results],
+        confidence=result["_meta"].get("confidence"),
+        semantic_used=False,
+        repo_is_stale=_probe.repo_is_stale,
+        **_feat,
+    )
 
     # Feature 1: Add negative_evidence if present
     if negative_evidence is not None:
@@ -948,7 +1115,7 @@ def _search_symbols_semantic(
             if decorator and not any(decorator.lower() in d.lower() for d in (sym.get("decorators") or [])):
                 continue
 
-        bm25 = 0.0 if semantic_only else _bm25_score(sym, query_terms, idf, avgdl, centrality)
+        bm25 = 0.0 if semantic_only else _bm25_score(sym, query_terms, idf, avgdl, centrality, raw_query=query)
         if bm25 > max_bm25:
             max_bm25 = bm25
 
@@ -1001,6 +1168,12 @@ def _search_symbols_semantic(
             entry["score"] = round(score, 4)
         scored_results.append(entry)
 
+    # ── Full detail: materialize BEFORE packing (§1.2) ─────────────────────
+    # Semantic path had the same packer/materialization ordering bug.
+    if detail_level == "full":
+        for entry in scored_results:
+            _materialize_full_entry(entry, index, store, owner, name)
+
     # ── Token budget packing ───────────────────────────────────────────────
     if token_budget is not None:
         packed: list[dict] = []
@@ -1011,16 +1184,6 @@ def _search_symbols_semantic(
                 packed.append(entry)
                 used += b
         scored_results = packed
-
-    # ── Full detail: inline source + docstring ─────────────────────────────
-    if detail_level == "full":
-        for entry in scored_results:
-            sym_raw = index._get_symbol_raw(entry["id"])
-            if sym_raw:
-                src = store.get_symbol_content(owner, name, entry["id"], _index=index)
-                entry["end_line"] = sym_raw.get("end_line", entry["line"])
-                entry["docstring"] = sym_raw.get("docstring", "")
-                entry["source"] = src or ""
 
     # ── Meta ───────────────────────────────────────────────────────────────
     raw_bytes = 0
@@ -1059,6 +1222,39 @@ def _search_symbols_semantic(
         "results": scored_results,
         "_meta": meta,
     }
+    from ..retrieval.confidence import attach_confidence as _attach_confidence
+    from ..retrieval.confidence import extract_ledger_features as _ledger_feats
+    from ..retrieval.freshness import FreshnessProbe as _FreshnessProbe
+    from ..storage.token_tracker import record_ranking_event as _record_ranking_event
+    _probe = _FreshnessProbe(
+        source_root=getattr(index, "source_root", "") or None,
+        indexed_at=getattr(index, "indexed_at", ""),
+        index_sha=getattr(index, "git_head", None),
+        file_mtimes=getattr(index, "file_mtimes", None),
+    )
+    _probe.annotate(scored_results)
+    meta["freshness"] = _probe.summary(scored_results)
+    # Phase 2: runtime confidence — zero-cost no-op when no traces ingested.
+    from ..runtime.confidence import attach_runtime_confidence as _attach_runtime
+    _runtime_summary = _attach_runtime(
+        scored_results,
+        str(store._sqlite._db_path(owner, name)),
+        id_field="id",
+    )
+    if _runtime_summary:
+        meta["runtime_freshness"] = _runtime_summary
+    _attach_confidence(result, scored_results, is_stale=_probe.repo_is_stale)
+    _feat = _ledger_feats(scored_results)
+    _record_ranking_event(
+        tool="search_symbols",
+        repo=f"{owner}/{name}",
+        query=query,
+        returned_ids=[r.get("id", "") for r in scored_results],
+        confidence=result["_meta"].get("confidence"),
+        semantic_used=True,
+        repo_is_stale=_probe.repo_is_stale,
+        **_feat,
+    )
     best_score = max_cos if semantic_only else max_bm25
     if not scored_results or best_score < _ne_threshold:
         # Find files whose names partially match query terms
@@ -1246,6 +1442,11 @@ def _search_symbols_fusion(
             entry["channel_ranks"] = fr.channel_ranks
         scored_results.append(entry)
 
+    # Full detail: materialize BEFORE packing so byte_length reflects payload (§1.2).
+    if detail_level == "full":
+        for entry in scored_results:
+            _materialize_full_entry(entry, index, store, owner, name)
+
     # Budget packing
     budget_truncated = False
     if token_budget is not None:
@@ -1257,16 +1458,6 @@ def _search_symbols_fusion(
                 used_bytes += b
         budget_truncated = len(packed) < len(scored_results)
         scored_results = packed
-
-    # Full detail
-    if detail_level == "full":
-        for entry in scored_results:
-            sym = index._get_symbol_raw(entry["id"])
-            if sym:
-                source = store.get_symbol_content(owner, name, entry["id"], _index=index)
-                entry["end_line"] = sym.get("end_line", entry["line"])
-                entry["docstring"] = sym.get("docstring", "")
-                entry["source"] = source or ""
 
     # Token savings
     raw_bytes = 0
@@ -1309,6 +1500,39 @@ def _search_symbols_fusion(
         "results": scored_results,
         "_meta": meta,
     }
+    from ..retrieval.confidence import attach_confidence as _attach_confidence
+    from ..retrieval.confidence import extract_ledger_features as _ledger_feats
+    from ..retrieval.freshness import FreshnessProbe as _FreshnessProbe
+    from ..storage.token_tracker import record_ranking_event as _record_ranking_event
+    _probe = _FreshnessProbe(
+        source_root=getattr(index, "source_root", "") or None,
+        indexed_at=getattr(index, "indexed_at", ""),
+        index_sha=getattr(index, "git_head", None),
+        file_mtimes=getattr(index, "file_mtimes", None),
+    )
+    _probe.annotate(scored_results)
+    meta["freshness"] = _probe.summary(scored_results)
+    # Phase 2: runtime confidence — zero-cost no-op when no traces ingested.
+    from ..runtime.confidence import attach_runtime_confidence as _attach_runtime
+    _runtime_summary = _attach_runtime(
+        scored_results,
+        str(store._sqlite._db_path(owner, name)),
+        id_field="id",
+    )
+    if _runtime_summary:
+        meta["runtime_freshness"] = _runtime_summary
+    _attach_confidence(result, scored_results, is_stale=_probe.repo_is_stale)
+    _feat = _ledger_feats(scored_results)
+    _record_ranking_event(
+        tool="search_symbols_fusion",
+        repo=f"{owner}/{name}",
+        query=query,
+        returned_ids=[r.get("id", "") for r in scored_results],
+        confidence=result["_meta"].get("confidence"),
+        semantic_used=True,
+        repo_is_stale=_probe.repo_is_stale,
+        **_feat,
+    )
 
     if cacheable and cache_key is not None:
         _result_cache_put(cache_key, result)

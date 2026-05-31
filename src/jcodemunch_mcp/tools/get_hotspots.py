@@ -155,7 +155,7 @@ def get_hotspots(
     candidates.sort(key=lambda x: -x["hotspot_score"])
     top = candidates[:max(1, top_n)]
 
-    has_complexity_data = any(c["cyclomatic"] > 0 for c in candidates)
+    has_complexity_data = any(c.get("cyclomatic", 0) > 0 for c in top)
     note = None
     if not has_complexity_data:
         note = (

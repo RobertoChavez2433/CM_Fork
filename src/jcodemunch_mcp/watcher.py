@@ -25,6 +25,7 @@ from .reindex_state import (
     mark_reindex_failed,
 )
 from .storage import IndexStore
+from .storage import process_locks
 from .path_map import parse_path_map, remap
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,13 @@ def _watcher_output(msg: str, *, quiet: bool, log_file_handle: Optional[IO] = No
 # Lock file helpers
 # ---------------------------------------------------------------------------
 
+# v1.106.0: lock primitives moved to storage.process_locks so save_index and
+# other write paths can share the same scheme. These thin wrappers preserve
+# the original watcher-only API surface so existing callers/tests keep working.
+
+_WATCHER_SCOPE = "watcher"
+
+
 def _lock_dir(storage_path: Optional[str]) -> Path:
     """Return the directory for lock files, creating it if needed."""
     if storage_path:
@@ -73,157 +81,54 @@ def _lock_dir(storage_path: Optional[str]) -> Path:
 
 def _folder_hash(folder_path: str) -> str:
     """Return SHA-256 hash (first 12 hex chars) of a normalized folder path."""
-    resolved = str(Path(folder_path).resolve())
-    if sys.platform == "win32":
-        resolved = resolved.lower()
-    return hashlib.sha256(resolved.encode()).hexdigest()[:12]
+    return process_locks._path_hash(folder_path)
 
 
 def _lock_path(folder_path: str, storage_path: Optional[str]) -> Path:
     """Return the lock file Path for a given folder."""
-    return _lock_dir(storage_path) / f"_watcher_{_folder_hash(folder_path)}.lock"
+    return process_locks.lock_path(_WATCHER_SCOPE, folder_path, storage_path)
 
 
 def _is_pid_alive(pid: int) -> bool:
     """Return True if a process with the given PID is running."""
-    if sys.platform == "win32":
-        import ctypes
-
-        class _BOOL(ctypes.Structure):
-            _fields_ = [("value", ctypes.c_int)]
-
-        kernel32 = ctypes.windll.kernel32
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if handle == 0:
-            return False
-        try:
-            kernel32.CloseHandle(handle)
-            return True
-        except OSError:
-            return False
-    else:
-        try:
-            os.kill(pid, 0)
-            return True
-        except (OSError, ProcessLookupError):
-            return False
+    return process_locks._is_pid_alive(pid)
 
 
 def _acquire_lock(folder_path: str, storage_path: Optional[str]) -> bool:
-    """
-    Attempt to acquire an exclusive lock for the given folder.
-
-    Uses O_EXCL for atomic file creation, eliminating the TOCTOU race window
-    that exists when checking lock existence before writing. On Unix, also
-    uses fcntl.flock() for OS-level advisory locking.
-
-    Returns True if the lock was acquired, False if another watcher
-    is already running (active PID).
-    """
-    lock_fp = _lock_path(folder_path, storage_path)
-
-    data = {
-        "pid": os.getpid(),
-        "folder": folder_path,
-        "started_at": datetime.now(timezone.utc).isoformat(),
-    }
-    data_bytes = json.dumps(data).encode("utf-8")
-
-    def _try_atomic_create() -> bool:
-        """Attempt atomic lock file creation using O_EXCL. Returns True on success."""
-        try:
-            fd = os.open(str(lock_fp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            try:
-                os.write(fd, data_bytes)
-            finally:
-                os.close(fd)
-            return True
-        except FileExistsError:
-            return False
-        except OSError:
-            return False
-
-    # Step 1: Try atomic creation (fast path - no pre-check)
-    if _try_atomic_create():
-        # Success - apply OS-level flock on Unix
-        if fcntl is not None:
-            fd = os.open(str(lock_fp), os.O_RDWR)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)
-                # Race: another process grabbed the lock between create and flock
-                # (should be rare on Unix). Clean up our file.
-                try:
-                    lock_fp.unlink()
-                except OSError:
-                    pass
-                return False
-            _lock_fds[folder_path] = fd
-        return True
-
-    # Step 2: Lock file exists - check if it's stale or active
-    try:
-        data = json.loads(lock_fp.read_text(encoding="utf-8"))
-        pid = data.get("pid")
-        if pid is None:
-            logger.info("Removing stale lock for %s (no pid key)", folder_path)
-        elif _is_pid_alive(pid):
-            logger.info("Watcher already running for %s (PID %s)", folder_path, pid)
-            return False
-        else:
-            logger.info("Removing stale lock for %s (PID %s is dead)", folder_path, pid)
-    except (json.JSONDecodeError, OSError):
-        logger.info("Removing corrupted lock for %s", folder_path)
-
-    # Step 3: Clean up stale lock and retry
-    try:
-        lock_fp.unlink()
-    except OSError:
-        # Couldn't delete (locked by another process on Windows, or race).
-        # Proceed to retry anyway - O_EXCL will handle it.
-        pass
-
-    time.sleep(0.05)  # Brief pause to reduce collision window
-
-    if _try_atomic_create():
-        # Success on retry
-        if fcntl is not None:
-            fd = os.open(str(lock_fp), os.O_RDWR)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)
-                try:
-                    lock_fp.unlink()
-                except OSError:
-                    pass
-                return False
-            _lock_fds[folder_path] = fd
-        return True
-
-    # Step 4: Still can't create - either another process won the race, or
-    # the OS is holding the file locked (Windows). Give up gracefully.
-    logger.warning("Could not acquire lock for %s", folder_path)
-    return False
+    """Attempt to acquire an exclusive watcher-slot lock for the given folder."""
+    return process_locks.acquire(_WATCHER_SCOPE, folder_path, storage_path)
 
 
 def _release_lock(folder_path: str, storage_path: Optional[str]) -> None:
-    """Release and remove the lock for the given folder."""
-    # Release flock on Unix
-    if folder_path in _lock_fds:
+    """Release and remove the watcher-slot lock for the given folder."""
+    process_locks.release(_WATCHER_SCOPE, folder_path, storage_path)
+    _touch_watcher_signal(folder_path, storage_path)
+
+
+def _watcher_signal_path(folder_path: str, storage_path: Optional[str]) -> Path:
+    """Return the per-folder watcher release signal path."""
+    return process_locks.lock_path(_WATCHER_SCOPE, folder_path, storage_path).with_suffix(".signal")
+
+
+def _touch_watcher_signal(folder_path: str, storage_path: Optional[str]) -> None:
+    """Notify standby watcher managers that a folder lock may be available."""
+    signal_path = _watcher_signal_path(folder_path, storage_path)
+    payload = {
+        "scope": _WATCHER_SCOPE,
+        "target": folder_path,
+        "pid": os.getpid(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp_path = signal_path.with_name(f"{signal_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_path.replace(signal_path)
+    except OSError:
+        logger.debug("Failed to touch watcher signal for %s", folder_path, exc_info=True)
         try:
-            os.close(_lock_fds[folder_path])
+            tmp_path.unlink()
         except OSError:
             pass
-        del _lock_fds[folder_path]
-
-    # Delete lock file
-    try:
-        _lock_path(folder_path, storage_path).unlink()
-    except OSError:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -270,9 +175,9 @@ async def _watch_single(
     # _local_repo_id returns "local/name-hash" — the full identifier for reindex_state.
     # IndexStore.load_index(owner, name) requires the split components.
     _pairs = parse_path_map()
-    repo_id = _local_repo_id(remap(folder_path, _pairs, reverse=True))
-    _repo_owner, _repo_store_name = repo_id.split("/", 1)
     store = IndexStore(base_path=storage_path)
+    repo_id = _local_repo_id(remap(folder_path, _pairs, reverse=True), store=store)
+    _repo_owner, _repo_store_name = repo_id.split("/", 1)
 
     # Memory hash cache: rel_path -> content hash (for WatcherChange old_hash passthrough)
     _hash_cache: dict[str, str] = {}
@@ -465,6 +370,12 @@ class WatcherManager:
         self._log_file_handle = log_file_handle
         self._on_reindex = on_reindex
         self._stop_event: Optional[asyncio.Event] = None
+        # Standby tracking for failover
+        self._standby: set[str] = set()
+        self._standby_tasks: dict[str, asyncio.Task] = {}
+        self._last_takeover_attempt: dict[str, float] = {}
+        self._takeover_retry_seconds = 30.0
+        self._takeover_throttle_seconds = 1.0
 
     # ── Public API ──────────────────────────────────────────────────────────
 
@@ -475,6 +386,106 @@ class WatcherManager:
     def list_folders(self) -> list[str]:
         """Return sorted list of watched folders."""
         return sorted(self._watched)
+
+    # ── Standby helpers ──────────────────────────────────────────────────────
+
+    def _mark_standby(self, folder: str) -> None:
+        self._standby.add(folder)
+        task = self._standby_tasks.get(folder)
+        if task is None or task.done():
+            self._standby_tasks[folder] = asyncio.create_task(
+                self._standby_signal_loop(folder),
+                name=f"watch-standby:{folder}",
+            )
+
+    async def _standby_signal_loop(self, folder: str) -> None:
+        signal_path = _watcher_signal_path(folder, self._storage_path)
+        signal_dir = signal_path.parent
+        try:
+            from watchfiles import awatch
+        except ImportError:
+            return
+
+        while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                return
+            try:
+                async for changes in awatch(str(signal_dir), recursive=False, step=200):
+                    if self._stop_event is not None and self._stop_event.is_set():
+                        return
+                    changed_paths = {str(Path(path)) for _, path in changes}
+                    if str(signal_path) in changed_paths:
+                        await self.maybe_takeover(folder)
+                        if folder in self._watched:
+                            return
+            except asyncio.CancelledError:
+                raise  # Propagate without logging — cancellation is normal shutdown
+            except Exception:
+                logger.warning(
+                    "Watcher standby signal loop failed for %s, restarting in 5s",
+                    folder,
+                    exc_info=True,
+                )
+                await asyncio.sleep(5.0)
+
+    def _clear_standby(self, folder: str) -> None:
+        self._standby.discard(folder)
+        task = self._standby_tasks.pop(folder, None)
+        if task is not None:
+            task.cancel()
+        self._last_takeover_attempt.pop(folder, None)
+
+    def _start_watch_task(self, folder: str) -> asyncio.Task:
+        task = asyncio.create_task(
+            _watch_single(
+                folder_path=folder,
+                debounce_ms=self._debounce_ms,
+                use_ai_summaries=self._use_ai_summaries,
+                storage_path=self._storage_path,
+                extra_ignore_patterns=self._extra_ignore_patterns,
+                follow_symlinks=self._follow_symlinks,
+                on_reindex=self._on_reindex,
+                quiet=self._quiet,
+                log_file_handle=self._log_file_handle,
+            ),
+            name=f"watch:{folder}",
+        )
+        self._active[folder] = task
+        self._watched.add(folder)
+        return task
+
+    async def maybe_takeover(self, folder: str) -> dict:
+        """Try to become the active watcher for a standby folder."""
+        folder = str(Path(folder).expanduser().resolve())
+        if folder in self._watched:
+            return {"status": "already_watched", "folder": folder}
+
+        now = time.monotonic()
+        last_attempt = self._last_takeover_attempt.get(folder, 0.0)
+        if now - last_attempt < self._takeover_throttle_seconds:
+            return {"status": "throttled", "folder": folder}
+        self._last_takeover_attempt[folder] = now
+
+        if not _acquire_lock(folder, self._storage_path):
+            self._mark_standby(folder)
+            return {"status": "lock_failed", "folder": folder, "standby": True}
+
+        self._locked.add(folder)
+        try:
+            self._clear_standby(folder)
+            self._start_watch_task(folder)
+            _watcher_output(
+                f"WatcherManager: standby took over {folder}",
+                quiet=self._quiet,
+                log_file_handle=self._log_file_handle,
+            )
+            return {"status": "started", "folder": folder}
+        except Exception:
+            self._locked.discard(folder)
+            _release_lock(folder, self._storage_path)
+            raise
+
+    # ── Folder management ────────────────────────────────────────────────────
 
     async def add_folder(self, folder: str) -> dict:
         """Add a folder to watch, acquiring lock and starting watch task.
@@ -489,33 +500,20 @@ class WatcherManager:
 
         # Acquire lock
         if not _acquire_lock(folder, self._storage_path):
-            return {"status": "lock_failed", "folder": folder}
+            self._mark_standby(folder)
+            return {"status": "lock_failed", "folder": folder, "standby": True}
 
         self._locked.add(folder)
+        self._clear_standby(folder)
 
         try:
-            task = asyncio.create_task(
-                _watch_single(
-                    folder_path=folder,
-                    debounce_ms=self._debounce_ms,
-                    use_ai_summaries=self._use_ai_summaries,
-                    storage_path=self._storage_path,
-                    extra_ignore_patterns=self._extra_ignore_patterns,
-                    follow_symlinks=self._follow_symlinks,
-                    on_reindex=self._on_reindex,
-                    quiet=self._quiet,
-                    log_file_handle=self._log_file_handle,
-                ),
-                name=f"watch:{folder}",
-            )
-            self._active[folder] = task
-            self._watched.add(folder)
+            self._start_watch_task(folder)
             _watcher_output(
                 f"WatcherManager: started watching {folder}",
                 quiet=self._quiet,
                 log_file_handle=self._log_file_handle,
             )
-            return {"status": "started", "folder": folder, "task": task}
+            return {"status": "started", "folder": folder, "task": self._active[folder]}
         except Exception as exc:
             # Clean up on failure
             self._locked.discard(folder)
@@ -530,6 +528,9 @@ class WatcherManager:
         folder = str(Path(folder).expanduser().resolve())
 
         if folder not in self._watched:
+            # Also cancel any orphaned standby task so a future lock release
+            # does not unexpectedly restart watching for this folder.
+            self._clear_standby(folder)
             return {"status": "not_watched", "folder": folder}
 
         # Cancel and await task
@@ -595,7 +596,8 @@ class WatcherManager:
     async def _do_reindex(self, folder: str, **kwargs) -> dict:
         """Perform the actual reindex operation."""
         _pairs = parse_path_map()
-        repo_id = _local_repo_id(remap(folder, _pairs, reverse=True))
+        store = IndexStore(base_path=self._storage_path)
+        repo_id = _local_repo_id(remap(folder, _pairs, reverse=True), store=store)
         mark_reindex_start(repo_id)
         try:
             result = await asyncio.to_thread(
@@ -619,43 +621,76 @@ class WatcherManager:
             return {"status": "error", "folder": folder, "error": str(exc)}
 
     async def run(self) -> None:
-        """Main loop: wait on stop_event, monitor for crashed tasks."""
+        """Main loop: monitor for crashed tasks and restart them. Self-restarts on crash."""
         if self._stop_event is None:
             self._stop_event = asyncio.Event()
 
-        while not self._stop_event.is_set():
-            # Check for crashed tasks and restart them
-            for folder in list(self._active):
-                task = self._active.get(folder)
-                if task and task.done() and not task.cancelled():
-                    exc = task.exception()
-                    if exc:
-                        _watcher_output(
-                            f"WatcherManager: task crashed for {folder}: {exc}, restarting...",
-                            quiet=self._quiet,
-                            log_file_handle=self._log_file_handle,
-                        )
-                        # Restart
-                        new_task = asyncio.create_task(
-                            _watch_single(
-                                folder_path=folder,
-                                debounce_ms=self._debounce_ms,
-                                use_ai_summaries=self._use_ai_summaries,
-                                storage_path=self._storage_path,
-                                extra_ignore_patterns=self._extra_ignore_patterns,
-                                follow_symlinks=self._follow_symlinks,
-                                quiet=self._quiet,
-                                log_file_handle=self._log_file_handle,
-                            ),
-                            name=f"watch:{folder}",
-                        )
-                        self._active[folder] = new_task
-            await asyncio.sleep(5.0)
+        _restart_count = 0
+        _MAX_RESTARTS = 5
+
+        while True:
+            # Exit immediately if already stopped
+            if self._stop_event.is_set():
+                break
+            try:
+                while not self._stop_event.is_set():
+                    # Check for crashed tasks and restart them
+                    for folder in list(self._active):
+                        task = self._active.get(folder)
+                        if task and task.done() and not task.cancelled():
+                            exc = task.exception()
+                            if exc:
+                                _watcher_output(
+                                    f"WatcherManager: task crashed for {folder}: {exc}, restarting...",
+                                    quiet=self._quiet,
+                                    log_file_handle=self._log_file_handle,
+                                )
+                                # Restart — cancel the dead task and start a replacement
+                                task.cancel()
+                                self._start_watch_task(folder)
+                    # Retry standby folders on fallback interval
+                    for folder in list(self._standby):
+                        await self.maybe_takeover(folder)
+                    sleep_seconds = self._takeover_retry_seconds if self._standby else 5.0
+                    await asyncio.sleep(sleep_seconds)
+                # Inner loop exited normally — reset restart counter
+                _restart_count = 0
+            except asyncio.CancelledError:
+                raise  # Propagate cancellation — signals shutdown
+            except Exception as exc:
+                _restart_count += 1
+                _watcher_output(
+                    f"WatcherManager run() crashed ({_restart_count}/{_MAX_RESTARTS}): {exc}",
+                    quiet=self._quiet,
+                    log_file_handle=self._log_file_handle,
+                )
+                if _restart_count >= _MAX_RESTARTS:
+                    _watcher_output(
+                        "WatcherManager run() abandoned after 5 consecutive crashes",
+                        quiet=self._quiet,
+                        log_file_handle=self._log_file_handle,
+                    )
+                    break
+                await asyncio.sleep(0.1)  # Prevent spin-loop on persistent crash
+
+            # Inner loop exited — check if this is a graceful shutdown
+            if self._stop_event is not None and self._stop_event.is_set():
+                break  # Stop was requested — exit run() entirely
 
     def stop(self) -> None:
         """Signal the manager loop to stop."""
         if self._stop_event:
             self._stop_event.set()
+        for folder, task in list(self._active.items()):
+            task.cancel()
+            self._active.pop(folder, None)
+            self._watched.discard(folder)
+            if folder in self._locked:
+                self._locked.discard(folder)
+                _release_lock(folder, self._storage_path)
+        # Clear all standby state
+        for folder in list(self._standby):
+            self._clear_standby(folder)
 
 
 # ---------------------------------------------------------------------------
@@ -868,7 +903,7 @@ async def sync_folders(
     errors = 0
 
     for folder in resolved:
-        repo_id = _local_repo_id(remap(folder, _pairs, reverse=True))
+        repo_id = _local_repo_id(remap(folder, _pairs, reverse=True), store=store)
         print(f"Syncing {folder}...", file=sys.stderr)
         mark_reindex_start(repo_id)
         try:
@@ -905,11 +940,12 @@ async def sync_folders(
 # worktree helpers
 # ---------------------------------------------------------------------------
 
-def _local_repo_id(folder_path: str) -> str:
+def _local_repo_id(folder_path: str, store: Optional[IndexStore] = None) -> str:
     """Compute the repo identifier that index_folder would use for a local path."""
-    p = Path(folder_path).resolve()
-    digest = hashlib.sha1(str(p).encode("utf-8")).hexdigest()[:8]
-    return f"local/{p.name}-{digest}"
+    from .storage.git_root import resolve_index_identity
+
+    decision = resolve_index_identity(folder_path, mode="config", store=store)
+    return f"{decision.owner}/{decision.name}"
 
 
 def parse_git_worktrees(repo_path: str) -> set[str]:
@@ -1035,7 +1071,8 @@ async def watch_claude_worktrees(
             except (asyncio.CancelledError, Exception):
                 pass
         _pairs = parse_path_map()
-        repo_id = _local_repo_id(remap(folder, _pairs, reverse=True))
+        store = IndexStore(base_path=storage_path)
+        repo_id = _local_repo_id(remap(folder, _pairs, reverse=True), store=store)
         try:
             result = await asyncio.to_thread(
                 invalidate_cache, repo=repo_id, storage_path=storage_path,

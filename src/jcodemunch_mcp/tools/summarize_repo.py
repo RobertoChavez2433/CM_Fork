@@ -6,7 +6,7 @@ from typing import Optional
 
 from ..storage import IndexStore
 from ..summarizer import summarize_symbols
-from ._utils import resolve_repo
+from ._utils import index_status_to_tool_error, resolve_repo
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ def summarize_repo(
     index = store.load_index(owner, name)
 
     if not index:
-        return {"error": f"Repository not indexed: {owner}/{name}"}
+        return index_status_to_tool_error(store.inspect_index(owner, name))
 
     if not index.symbols:
         return {
@@ -100,7 +100,10 @@ def summarize_repo(
         owner, name, len(symbols), force,
     )
 
-    symbols = summarize_symbols(symbols, use_ai=True)
+    # Pass source_root as `repo` so project-aware config reads honor
+    # `.jcodemunch.jsonc` overrides for summarizer_model / provider (#304).
+    _index_source_root = getattr(index, "source_root", "") or None
+    symbols = summarize_symbols(symbols, use_ai=True, repo=_index_source_root)
 
     updated = sum(1 for sym in symbols if sym.summary != before.get(sym.id, ""))
     skipped = len(symbols) - updated

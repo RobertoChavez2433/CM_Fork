@@ -54,6 +54,15 @@ If you only remember one thing from this guide, make it this:
 
 # 1. Quick Start
 
+> **PyPI review in progress ([#308](https://github.com/jgravelle/jcodemunch-mcp/issues/308)):**
+> `pip install jcodemunch-mcp` and bare `uvx jcodemunch-mcp` won't resolve during
+> the review. Install from the repo instead:
+> `pip install "git+https://github.com/jgravelle/jcodemunch-mcp.git"`, or in
+> MCP-client config use `"command": "uvx", "args": ["--from",
+> "git+https://github.com/jgravelle/jcodemunch-mcp.git", "jcodemunch-mcp"]`. A
+> pinned-wheel config example is shown later in this guide. Revert to the bare
+> name once PyPI access is restored.
+
 ## Install
 
 ```bash
@@ -69,6 +78,8 @@ jcodemunch-mcp --help
 ### Recommended: use `uvx` in MCP clients
 
 For MCP client configuration, `uvx` is usually the better choice because it runs the package on demand and avoids PATH headaches.
+
+> **`'uvx' is not recognized` (Windows / Cursor / any client)?** `uvx` ships with [uv](https://docs.astral.sh/uv/). Install it with `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`, then **fully restart your editor** so it picks up the new PATH. To skip uv entirely: `python -m pip install` the package and launch with `command: "python"`, `args: ["-m", "jcodemunch_mcp"]` instead.
 
 ---
 
@@ -296,18 +307,19 @@ Add to `.vscode/settings.json`:
 
 ## Google Antigravity
 
-1. Open the Agent pane
-2. Click the `⋯` menu
-3. Choose **MCP Servers** → **Manage MCP Servers**
-4. Open **View raw config**
-5. Add:
+Antigravity's `agy` CLI inherits Gemini-CLI's config shape. Edit
+`~/.gemini/config/mcp_config.json` and add the `jcodemunch` entry:
 
 ```json
 {
   "mcpServers": {
     "jcodemunch": {
       "command": "uvx",
-      "args": ["jcodemunch-mcp"],
+      "args": [
+        "--from",
+        "https://github.com/jgravelle/jcodemunch-mcp/releases/download/v1.108.27/jcodemunch_mcp-1.108.27-py3-none-any.whl",
+        "jcodemunch-mcp"
+      ],
       "env": {
         "GITHUB_TOKEN": "ghp_...",
         "ANTHROPIC_API_KEY": "sk-ant-..."
@@ -317,7 +329,23 @@ Add to `.vscode/settings.json`:
 }
 ```
 
-Restart the MCP server afterward.
+On first `/mcp` load inside `agy`, the CLI caches each tool schema at
+`~/.gemini/antigravity-cli/mcp/jcodemunch/<tool>.json`. Permissions live in
+`~/.gemini/antigravity-cli/settings.json` as
+`"permissions": { "allow": [ "mcp(jcodemunch/*)" ] }`. Restart `agy` after
+editing the config.
+
+The `https://github.com/.../v1.108.27/...whl` URL is the temporary
+PyPI-outage workaround (see the banner at the top of README.md).
+Once PyPI access is restored, swap the args back to `["jcodemunch-mcp"]`.
+
+Prefer not to track a version? Point `--from` at the repo instead and it
+always pulls the latest (requires `git`; builds from source):
+`["--from", "git+https://github.com/jgravelle/jcodemunch-mcp.git", "jcodemunch-mcp"]`.
+
+If you already have jcodemunch configured for Claude Code or Gemini CLI,
+`agy plugin import claude` (or `import gemini`) can pull the existing
+config across without re-editing JSON.
 
 ---
 
@@ -600,7 +628,19 @@ These IDs stay stable across re-indexing as long as path, qualified name, and ki
 
 | Tool | What it does | Key parameters |
 |------|--------------|----------------|
-| `get_session_stats` | Token savings, cost avoided, and per-tool breakdown for the current session | — |
+| `get_session_stats` | Token savings, cost avoided, per-tool breakdown, and `latency_per_tool` (p50/p95/max/error_rate) for the current session | — |
+| `analyze_perf` | Per-tool latency telemetry + cache hit-rates. Defaults to in-memory session ring; `window=1h\|24h\|7d\|all` reads `~/.code-index/telemetry.db` (opt-in). `compare_release="X.Y.Z"` diffs against a saved token baseline. `ledger=true` summarises ranking events. | `window`, `top`, `tool`, `compare_release`, `ledger` |
+| `tune_weights` | Learn per-repo retrieval weights from the v1.78.0 ranking ledger. Writes `~/.code-index/tuning.jsonc` with `semantic_weight` / `identity_boost` overrides applied at query time. | `repo`, `dry_run`, `min_events`, `explain` |
+| `check_embedding_drift` | Pin (or re-check) a 16-string canary against the active embedding provider. Catches silent provider model changes that quietly degrade hybrid retrieval. | `capture`, `force`, `threshold` |
+
+### Retrieval health signals (v1.74.0+)
+
+Every retrieval response now carries:
+
+- `_meta.confidence` — calibrated 0–1 retrieval-quality score on `search_symbols` / `plan_turn` / `get_ranked_context`. Combine top-1/top-2 score gap, top-1 strength, identity match, and freshness.
+- `_meta.freshness` — `{fresh, edited_uncommitted, stale_index}` counts plus `repo_is_stale` flag derived from index SHA vs `git rev-parse HEAD` and per-file mtime checks.
+- Per-symbol `_freshness` field on each entry — useful when a partial reindex left some files stale.
+
 
 
 

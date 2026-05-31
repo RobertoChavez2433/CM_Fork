@@ -4,8 +4,11 @@ import json
 import posixpath
 import re
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Optional
+
+from .astro_shared import mask_html_comments_keep_offsets, split_astro_frontmatter
 
 
 # ---------------------------------------------------------------------------
@@ -22,8 +25,49 @@ _JS_IMPORT_FROM = re.compile(
 _JS_SIDE_EFFECT = re.compile(r"""(?:^|\n)\s*import\s+['"]([^'"]+)['"]""", re.MULTILINE)
 # JS/TS: require('specifier')
 _JS_REQUIRE = re.compile(r"""require\s*\(\s*['"]([^'"]+)['"]\s*\)""", re.MULTILINE)
-# JS/TS: export { A } from 'specifier'  (re-export without full import parse)
-_JS_REEXPORT = re.compile(r"""(?:^|\n)\s*export\s+\{[^}]*\}\s+from\s+['"]([^'"]+)['"]""", re.MULTILINE)
+# JS/TS: export { A, B as C } from 'specifier'  (selective re-export)
+# Captures the brace contents so the graph builder can do per-name barrel
+# routing — `import { A } from './barrel'` credits the leaf `A` came from,
+# not every leaf the barrel re-exports.
+_JS_REEXPORT_NAMED = re.compile(
+    r"""(?:^|\n)\s*export\s+\{([^}]*)\}\s+from\s+['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+# JS/TS: export * from 'specifier'  or  export * as ns from 'specifier'  (wildcard re-export = barrel)
+# Wildcard means "anyone importing this barrel could be using any exported
+# symbol", so the graph builder transitively credits every re-exported leaf.
+_JS_REEXPORT_STAR = re.compile(
+    r"""(?:^|\n)\s*export\s*\*\s*(?:as\s+\w+\s+)?from\s+['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+
+
+def _parse_reexport_clause(raw: str) -> list[dict]:
+    """Parse the brace contents of `export { ... } from <spec>`.
+
+    Returns a list of {exposed, original} dicts. Handles:
+        Foo              -> {exposed: Foo, original: Foo}
+        Foo as Bar       -> {exposed: Bar, original: Foo}
+        default as Qux   -> {exposed: Qux, original: default}
+        type Foo         -> {exposed: Foo, original: Foo}  (TS type-only)
+    """
+    origins: list[dict] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        # Strip TS `type ` prefix.
+        part = re.sub(r"^type\s+", "", part).strip()
+        if not part:
+            continue
+        m = re.match(r"^(\S+)\s+as\s+(\S+)$", part)
+        if m:
+            origins.append({"original": m.group(1), "exposed": m.group(2)})
+        else:
+            # Single token; may be `default` (covers `export { default } from`).
+            tok = part.split()[0]
+            origins.append({"original": tok, "exposed": tok})
+    return origins
 # JS/TS: import('specifier') — dynamic import (Vue Router lazy routes, code splitting)
 _JS_DYNAMIC_IMPORT = re.compile(r"""import\s*\(\s*['"]([^'"]+)['"]\s*\)""", re.MULTILINE)
 
@@ -51,6 +95,13 @@ _C_INCLUDE = re.compile(r"""^#include\s+[<"]([^>"]+)[>"]""", re.MULTILINE)
 
 # Assembly: .include "foo" / .incbin "foo" / %include "foo"
 _ASM_INCLUDE = re.compile(r"""^\s*[.%]include\s+["']([^"']+)["']""", re.MULTILINE | re.IGNORECASE)
+
+# VHDL: library ieee; / use ieee.std_logic_1164.all;
+_VHDL_LIBRARY = re.compile(r"""^\s*library\s+(\w+)\s*;""", re.MULTILINE | re.IGNORECASE)
+_VHDL_USE = re.compile(r"""^\s*use\s+([\w.]+)\s*;""", re.MULTILINE | re.IGNORECASE)
+
+# Verilog/SystemVerilog: `include "foo.vh"
+_VERILOG_INCLUDE = re.compile(r"""^\s*`include\s+["']([^"']+)["']""", re.MULTILINE)
 
 # Ruby: require 'foo' / require_relative 'bar'
 _RUBY_REQUIRE = re.compile(r"""(?:require|require_relative)\s+['"]([^'"]+)['"]""", re.MULTILINE)
@@ -88,19 +139,55 @@ def _clean_names(raw: str) -> list[str]:
 
 
 def _extract_js_imports(content: str) -> list[dict]:
-    edges = []
+    edges: list[dict] = []
     seen: set[str] = set()
 
-    def add(specifier: str, names: list[str]) -> None:
+    def add(
+        specifier: str,
+        names: list[str],
+        *,
+        is_re_export: bool = False,
+        re_export_kind: Optional[str] = None,
+        re_export_origins: Optional[list[dict]] = None,
+    ) -> None:
         if specifier not in seen:
             seen.add(specifier)
-            edges.append({"specifier": specifier, "names": names})
-        else:
-            # Merge names into existing entry
-            for e in edges:
-                if e["specifier"] == specifier:
-                    e["names"] = sorted(set(e["names"]) | set(names))
-                    break
+            edge: dict = {"specifier": specifier, "names": names}
+            if is_re_export:
+                edge["is_re_export"] = True
+                if re_export_kind:
+                    edge["re_export_kind"] = re_export_kind
+                if re_export_origins:
+                    edge["re_export_origins"] = list(re_export_origins)
+            edges.append(edge)
+            return
+        # Merge into existing entry. Promote to re-export if either source
+        # flagged it. For mixed-kind merges (selective + wildcard against the
+        # same specifier — `export { X } from './x'; export * from './x'`),
+        # wildcard wins because it's the looser semantic.
+        for e in edges:
+            if e["specifier"] != specifier:
+                continue
+            e["names"] = sorted(set(e["names"]) | set(names))
+            if not is_re_export:
+                return
+            e["is_re_export"] = True
+            existing_kind = e.get("re_export_kind")
+            if re_export_kind == "wildcard" or existing_kind == "wildcard":
+                e["re_export_kind"] = "wildcard"
+                # Wildcard supersedes selective origins; drop them.
+                e.pop("re_export_origins", None)
+            elif re_export_kind == "selective":
+                e["re_export_kind"] = "selective"
+                if re_export_origins:
+                    existing = e.get("re_export_origins", [])
+                    seen_exposed = {o["exposed"] for o in existing}
+                    for o in re_export_origins:
+                        if o["exposed"] not in seen_exposed:
+                            existing.append(o)
+                            seen_exposed.add(o["exposed"])
+                    e["re_export_origins"] = existing
+            return
 
     for m in _JS_IMPORT_FROM.finditer(content):
         named_group, default_group, extra_named, specifier = m.group(1), m.group(2), m.group(3), m.group(4)
@@ -119,10 +206,29 @@ def _extract_js_imports(content: str) -> list[dict]:
     for m in _JS_REQUIRE.finditer(content):
         add(m.group(1), [])
 
-    for m in _JS_REEXPORT.finditer(content):
-        # Only add if not already captured by _JS_IMPORT_FROM
-        if m.group(1) not in seen:
-            add(m.group(1), [])
+    for m in _JS_REEXPORT_NAMED.finditer(content):
+        # Selective re-export `export { X, Y as Z } from <spec>`.
+        # Tagged with re_export_kind="selective" + re_export_origins so the
+        # graph builder routes per-name: importers of `X` from the barrel
+        # credit the leaf, importers of unrelated names do not.
+        raw_names, specifier = m.group(1), m.group(2)
+        origins = _parse_reexport_clause(raw_names)
+        if not origins:
+            continue
+        exposed_names = [o["exposed"] for o in origins]
+        add(
+            specifier,
+            exposed_names,
+            is_re_export=True,
+            re_export_kind="selective",
+            re_export_origins=origins,
+        )
+
+    for m in _JS_REEXPORT_STAR.finditer(content):
+        # Wildcard re-export `export * from <spec>` — barrel pattern.
+        # Anyone importing the barrel could be using any re-exported symbol,
+        # so the graph builder transitively credits every leaf.
+        add(m.group(1), [], is_re_export=True, re_export_kind="wildcard")
 
     for m in _JS_DYNAMIC_IMPORT.finditer(content):
         add(m.group(1), [])
@@ -215,6 +321,26 @@ def _extract_c_imports(content: str) -> list[dict]:
 
 def _extract_asm_imports(content: str) -> list[dict]:
     return [{"specifier": m.group(1), "names": []} for m in _ASM_INCLUDE.finditer(content)]
+
+
+def _extract_vhdl_imports(content: str) -> list[dict]:
+    edges = []
+    seen: set[str] = set()
+    for m in _VHDL_LIBRARY.finditer(content):
+        lib = m.group(1).lower()
+        if lib != "work" and lib not in seen:
+            seen.add(lib)
+            edges.append({"specifier": lib, "names": []})
+    for m in _VHDL_USE.finditer(content):
+        spec = m.group(1)
+        if spec not in seen:
+            seen.add(spec)
+            edges.append({"specifier": spec, "names": []})
+    return edges
+
+
+def _extract_verilog_imports(content: str) -> list[dict]:
+    return [{"specifier": m.group(1), "names": []} for m in _VERILOG_INCLUDE.finditer(content)]
 
 
 def _extract_ruby_imports(content: str) -> list[dict]:
@@ -528,6 +654,19 @@ def _extract_vue_template_components(content: str) -> list[str]:
     return sorted(components)
 
 
+def _extract_astro_template_components(content: str) -> list[str]:
+    """Extract component tags from Astro template content."""
+    template = mask_html_comments_keep_offsets(content)
+
+    components: set[str] = set()
+    for cm in _VUE_TEMPLATE_COMPONENT.finditer(template):
+        tag = cm.group("tag")
+        if tag.lower() in _HTML_STANDARD_ELEMENTS:
+            continue
+        components.add(_kebab_to_pascal(tag) if "-" in tag else tag)
+    return sorted(components)
+
+
 def _extract_vue_imports(content: str) -> list[dict]:
     """Extract imports from Vue SFC: script imports + template component usage."""
     edges = _extract_js_imports(content)
@@ -552,11 +691,44 @@ def _extract_vue_imports(content: str) -> list[dict]:
     return edges
 
 
+def _extract_astro_imports(content: str) -> list[dict]:
+    """Extract imports from Astro frontmatter + synthetic template usage edges."""
+    frontmatter, template_body, _, _ = split_astro_frontmatter(content)
+    edges = _extract_js_imports(frontmatter) if frontmatter is not None else []
+
+    template_components = _extract_astro_template_components(template_body)
+    if not template_components:
+        return edges
+
+    imported_names: set[str] = set()
+    for edge in edges:
+        imported_names.update(edge.get("names", []))
+
+    for component in template_components:
+        if component in imported_names:
+            continue
+        edges.append({"specifier": component, "names": [component]})
+
+    deduped: list[dict] = []
+    seen_keys: set[tuple[Optional[str], tuple[str, ...]]] = set()
+    for edge in edges:
+        key = (
+            edge.get("specifier"),
+            tuple(edge.get("names", [])),
+        )
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(edge)
+    return deduped
+
+
 _LANGUAGE_EXTRACTORS = {
     "javascript": _extract_js_imports,
     "typescript": _extract_js_imports,
     "tsx": _extract_js_imports,
     "jsx": _extract_js_imports,
+    "astro": _extract_astro_imports,
     "vue": _extract_vue_imports,
     "python": _extract_python_imports,
     "go": _extract_go_imports,
@@ -566,6 +738,7 @@ _LANGUAGE_EXTRACTORS = {
     "c": _extract_c_imports,
     "cpp": _extract_c_imports,
     "objc": _extract_c_imports,
+    "arduino": _extract_c_imports,
     "ruby": _extract_ruby_imports,
     "csharp": _extract_csharp_imports,
     "php": _extract_php_imports,
@@ -575,6 +748,8 @@ _LANGUAGE_EXTRACTORS = {
     "haskell": _extract_haskell_imports,
     "sql": _extract_sql_dbt_imports,
     "asm": _extract_asm_imports,
+    "vhdl": _extract_vhdl_imports,
+    "verilog": _extract_verilog_imports,
 }
 
 
@@ -600,7 +775,7 @@ def extract_imports(content: str, file_path: str, language: str) -> list[dict]:
         return []
 
 
-_JS_EXTENSIONS = (".js", ".ts", ".jsx", ".tsx", ".vue", ".mjs", ".cjs", ".svelte")
+_JS_EXTENSIONS = (".js", ".ts", ".jsx", ".tsx", ".vue", ".astro", ".mjs", ".cjs", ".svelte")
 _PY_EXTENSIONS = (".py",)
 _RUBY_EXTENSIONS = (".rb",)
 _ALL_EXTENSIONS = _JS_EXTENSIONS + _PY_EXTENSIONS + _RUBY_EXTENSIONS + (".go", ".dart")
@@ -722,21 +897,38 @@ def _get_norm_map(source_files: set[str]) -> dict[str, str]:
 
 
 def _candidates(base: str) -> list[str]:
-    """Generate path candidates with and without extension."""
+    """Generate path candidates with and without extension.
+
+    Cases:
+    - No extension (`./foo`): try every known source extension and the
+      barrel-index forms.
+    - JS extension (`./foo.js`): plus TS/TSX equivalents (TS-ESM convention).
+    - Recognized file extension other than .js: keep as-is.
+    - Unrecognized "extension" (`./injectable.decorator`, `./foo.service`,
+      `./order.spec` if treated as code): the dotted suffix is part of
+      the basename, not a file extension. Try the same candidates as
+      the no-extension case so TS/JS naming conventions like
+      `*.service.ts`, `*.decorator.ts`, `*.controller.ts` resolve.
+    """
     cands = [base]
     _, ext = posixpath.splitext(base)
     if not ext:
         for e in _ALL_EXTENSIONS:
             cands.append(base + e)
-        # index file
         for e in _JS_EXTENSIONS:
             cands.append(posixpath.join(base, "index" + e))
         cands.append(posixpath.join(base, "__init__.py"))
     elif ext == ".js":
-        # TypeScript ESM convention: 'import "./foo.js"' may resolve to './foo.ts' or './foo.tsx'
         stem = base[:-3]
         cands.append(stem + ".ts")
         cands.append(stem + ".tsx")
+    elif ext not in _ALL_EXTENSIONS:
+        # Dotted basename: TS/JS convention (`*.service`, `*.decorator`,
+        # `*.module`, `*.spec`, etc.). Treat the whole `base` as a stem.
+        for e in _ALL_EXTENSIONS:
+            cands.append(base + e)
+        for e in _JS_EXTENSIONS:
+            cands.append(posixpath.join(base, "index" + e))
     return cands
 
 
@@ -745,6 +937,14 @@ def _candidates(base: str) -> list[str]:
 # unrelated call sites that happen to reuse memory addresses. Frozenset hashing
 # is cached by Python after the first call, so repeat lookups are O(1).
 _python_roots_cache: dict[frozenset, tuple[str, ...]] = {}
+
+# Cache: frozenset(source_files) -> dict mapping package basename to the list
+# of parent directories where a same-named package dir (containing __init__.py)
+# exists. Enables resolving specifiers whose effective source root is injected
+# at runtime by conftest.py / PYTHONPATH / setuptools package_dir — the
+# specifier's first segment names the package, and its parent must be acting
+# as a source root, even if our structural detector can't see that.
+_python_package_parents_cache: dict[frozenset, dict[str, tuple[str, ...]]] = {}
 
 
 def _python_source_roots(source_files) -> tuple[str, ...]:
@@ -793,9 +993,37 @@ def _python_source_roots(source_files) -> tuple[str, ...]:
     return result
 
 
+def _python_package_parents(source_files) -> dict[str, tuple[str, ...]]:
+    """Map every package basename to the parent dirs where it appears.
+
+    Used as a resolver fallback for Python layouts where the effective source
+    root is injected at runtime (conftest.py sys.path shim, PYTHONPATH,
+    setuptools ``package_dir``). The import specifier's first segment is the
+    package name; its parent dir must be acting as a source root regardless
+    of whether our structural ``_python_source_roots`` could deduce that.
+    """
+    cache_key = source_files if isinstance(source_files, frozenset) else frozenset(source_files)
+    cached = _python_package_parents_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    parents: dict[str, set[str]] = {}
+    for f in source_files:
+        if f.endswith("/__init__.py"):
+            pkg_dir = f[: -len("/__init__.py")]
+            basename = posixpath.basename(pkg_dir)
+            parent = posixpath.dirname(pkg_dir)
+            parents.setdefault(basename, set()).add(parent)
+
+    result = {name: tuple(sorted(dirs)) for name, dirs in parents.items()}
+    _python_package_parents_cache[cache_key] = result
+    return result
+
+
 def _clear_python_roots_cache() -> None:
     """Test helper: drop the Python source roots cache between tests."""
     _python_roots_cache.clear()
+    _python_package_parents_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +1034,12 @@ def _clear_python_roots_cache() -> None:
 # changes during a session; a re-index is needed anyway if paths change).
 _alias_map_cache: dict[str, dict[str, list[str]]] = {}
 _ALIAS_MAP_LOCK = threading.Lock()
+
+# Directories to skip when walking for tsconfig files.
+_TSCONFIG_SKIP_DIRS = frozenset({
+    "node_modules", ".git", "dist", "build", "out", ".cache",
+    ".next", ".nuxt", ".svelte-kit", ".turbo", ".vercel",
+})
 
 
 def _norm_alias_replacement(rep: str, tsconfig_dir_rel: str = "") -> str:
@@ -885,6 +1119,71 @@ def _load_tsconfig_aliases(source_root: str) -> dict[str, list[str]]:
         data = _load_json(svelte_cfg)
         _ingest(data.get("compilerOptions", {}).get("paths", {}), tsconfig_dir_rel=".svelte-kit")
 
+    # Generic discovery: walk all tsconfig*.json / jsconfig*.json files in the
+    # repo tree (depth ≤ 4, skipping build/dependency dirs), following each
+    # file's `extends` chain.  This covers any workspace layout — apps/, libs/,
+    # services/, Nx/Turborepo — and repos that centralise aliases in a shared
+    # tsconfig.base.json or tsconfig.paths.json at any level.
+    seen_cfg: set[Path] = {
+        root / "tsconfig.json",
+        root / "jsconfig.json",
+        root / ".svelte-kit" / "tsconfig.json",
+    }
+
+    def _ingest_tsconfig_file(cfg_path: Path) -> None:
+        if cfg_path in seen_cfg:
+            return
+        seen_cfg.add(cfg_path)
+        if not cfg_path.is_file():
+            return
+        data = _load_json(cfg_path)
+        try:
+            cfg_dir_rel = cfg_path.parent.relative_to(root).as_posix()
+            if cfg_dir_rel == ".":
+                cfg_dir_rel = ""
+        except ValueError:
+            return  # outside repo root
+        paths = data.get("compilerOptions", {}).get("paths", {})
+        if paths:
+            _ingest(paths, tsconfig_dir_rel=cfg_dir_rel)
+        # Follow extends chain — handles tsconfig.base.json / tsconfig.paths.json pattern.
+        # TypeScript 5+ allows extends to be an array; normalise to list.
+        extends_val = data.get("extends")
+        if not extends_val:
+            return
+        if isinstance(extends_val, str):
+            extends_val = [extends_val]
+        for ref in extends_val:
+            if not isinstance(ref, str):
+                continue
+            ref_path = ref if ref.endswith(".json") else ref + ".json"
+            extended = (cfg_path.parent / ref_path).resolve()
+            try:
+                extended.relative_to(root)  # must stay inside the repo
+            except ValueError:
+                continue  # skip package references like "@tsconfig/recommended"
+            _ingest_tsconfig_file(extended)
+
+    def _walk_tsconfigs(directory: Path, depth: int) -> None:
+        # Depth 5 covers layouts up to apps/x/frontend/packages/bar/tsconfig.json.
+        if depth > 5:
+            return
+        try:
+            for entry in sorted(directory.iterdir()):
+                if entry.is_dir():
+                    if entry.name not in _TSCONFIG_SKIP_DIRS and not entry.name.startswith("."):
+                        _walk_tsconfigs(entry, depth + 1)
+                elif (
+                    entry.is_file()
+                    and entry.suffix == ".json"
+                    and (entry.name.startswith("tsconfig") or entry.name.startswith("jsconfig"))
+                ):
+                    _ingest_tsconfig_file(entry)
+        except PermissionError:
+            pass
+
+    _walk_tsconfigs(root, 0)
+
     with _ALIAS_MAP_LOCK:
         _alias_map_cache[source_root] = alias_map
     return alias_map
@@ -912,6 +1211,126 @@ def _expand_aliases(specifier: str, alias_map: dict[str, list[str]]) -> list[str
             for rep in replacements:
                 results.append(rep[2:] if rep.startswith("./") else rep)
     return results
+
+
+def build_re_export_maps(
+    imports: dict,
+    source_files: frozenset,
+    alias_map: Optional[dict] = None,
+    psr4_map: Optional[dict] = None,
+) -> tuple[dict[str, list[str]], dict[str, dict[str, tuple[str, str]]]]:
+    """Build wildcard + name-keyed re-export maps from raw import data.
+
+    Returns ``(wildcard_map, named_map)``:
+
+    * ``wildcard_map: {barrel_file -> [leaf_file]}`` for ``export * from <spec>``.
+    * ``named_map: {barrel_file -> {exposed_name -> (leaf_file, original_name)}}``
+      for ``export { Foo as Bar } from <spec>``. The ``original_name`` lets the
+      walker chase chains across renames (consumer imports ``Bar``, barrel
+      forwards ``Foo``, leaf may itself re-export ``Foo``).
+
+    Old indexes lacking ``re_export_kind`` default to wildcard semantics —
+    matches the v1.93 behavior so a fresh re-index is not strictly required.
+    """
+    wildcard: dict[str, list[str]] = {}
+    named: dict[str, dict[str, tuple[str, str]]] = {}
+    for src_file, file_imports in imports.items():
+        wild_leaves: list[str] = []
+        named_leaves: dict[str, tuple[str, str]] = {}
+        for imp in file_imports:
+            if not imp.get("is_re_export"):
+                continue
+            target = resolve_specifier(imp["specifier"], src_file, source_files, alias_map, psr4_map)
+            if not target or target == src_file:
+                continue
+            kind = imp.get("re_export_kind", "wildcard")
+            if kind == "selective":
+                for o in imp.get("re_export_origins", ()):
+                    exposed = o.get("exposed")
+                    original = o.get("original", exposed)
+                    if exposed and exposed not in named_leaves:
+                        named_leaves[exposed] = (target, original)
+            else:
+                wild_leaves.append(target)
+        if wild_leaves:
+            wildcard[src_file] = list(dict.fromkeys(wild_leaves))
+        if named_leaves:
+            named[src_file] = named_leaves
+    return wildcard, named
+
+
+def expand_barrel_leaves(
+    direct: str,
+    consumer_names: list[str],
+    wildcard_map: dict[str, list[str]],
+    named_map: dict[str, dict[str, tuple[str, str]]],
+) -> set[str]:
+    """Walk barrel chains to enumerate every leaf an importer transitively credits.
+
+    Args:
+        direct: The directly resolved import target (the barrel itself).
+        consumer_names: Names imported from ``direct`` by the consumer. An
+            empty list means namespace import / side-effect / require — no name
+            context, so we wildcard-expand AND walk every named leaf (the safe
+            over-credit fallback).
+        wildcard_map: Output of :func:`build_re_export_maps`.
+        named_map: Output of :func:`build_re_export_maps`.
+
+    Returns the set of leaf files (including ``direct``) the consumer should
+    credit. Cycle-safe via a visited set.
+    """
+    leaves: set[str] = {direct}
+    # Each queue entry is (barrel, names) — names=[] means "expand everything"
+    queue: deque = deque([(direct, list(consumer_names))])
+    visited: set[tuple[str, str]] = set()  # (barrel, name) — re-walk barrel under different name contexts
+
+    while queue:
+        barrel, names = queue.popleft()
+        wildcard_leaves = wildcard_map.get(barrel, ())
+        named_table = named_map.get(barrel, {})
+
+        if not names:
+            # No name context — wildcard fallback. Expand every wildcard leaf
+            # AND every named leaf (we don't know which name was used, so
+            # over-credit; matches the spec for namespace imports).
+            for leaf in wildcard_leaves:
+                if (leaf, "") not in visited:
+                    visited.add((leaf, ""))
+                    leaves.add(leaf)
+                    queue.append((leaf, []))
+            for exposed, (leaf, original) in named_table.items():
+                if (leaf, original) not in visited:
+                    visited.add((leaf, original))
+                    leaves.add(leaf)
+                    # Walk the leaf with the original name so chained selective
+                    # re-exports (`export { Foo } from './leaf'` where ./leaf is
+                    # itself a barrel) resolve correctly.
+                    queue.append((leaf, [original]))
+            continue
+
+        # Per-name routing
+        unrouted: list[str] = []
+        for n in names:
+            entry = named_table.get(n)
+            if entry is not None:
+                leaf, original = entry
+                if (leaf, original) not in visited:
+                    visited.add((leaf, original))
+                    leaves.add(leaf)
+                    queue.append((leaf, [original]))
+            else:
+                unrouted.append(n)
+
+        # Names not found in the named table might come from a wildcard
+        # re-export inside the same barrel (mixed barrel pattern).
+        if unrouted and wildcard_leaves:
+            for leaf in wildcard_leaves:
+                if (leaf, "") not in visited:
+                    visited.add((leaf, ""))
+                    leaves.add(leaf)
+                    queue.append((leaf, list(unrouted)))
+
+    return leaves
 
 
 def resolve_specifier(
@@ -990,6 +1409,24 @@ def resolve_specifier(
             for c in _candidates(prefixed):
                 if c in source_files:
                     return c
+        # Fallback for runtime-injected source roots (conftest.py sys.path
+        # shims, PYTHONPATH, setuptools package_dir): the specifier's first
+        # segment names a package that must sit directly under an effective
+        # source root. If that package appears anywhere in the tree, its
+        # parent dir is acting as a source root — even when the structural
+        # detector above can't see that because the parent is itself a
+        # package. Scoped by first-segment match, so no broad suffix sweep.
+        first_segment = specifier.split(".", 1)[0]
+        pkg_parents = _python_package_parents(source_files).get(first_segment)
+        if pkg_parents:
+            seen_roots = set(_python_source_roots(source_files))
+            for parent in pkg_parents:
+                if parent in seen_roots:
+                    continue  # already tried above
+                prefixed = f"{parent}/{module_path}" if parent else module_path
+                for c in _candidates(prefixed):
+                    if c in source_files:
+                        return c
 
     # Alias expansion (tsconfig compilerOptions.paths: @/*, $lib/*, etc.)
     if alias_map:

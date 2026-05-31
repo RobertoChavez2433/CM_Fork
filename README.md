@@ -1,23 +1,32 @@
+#### One-click installs:
+
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_jCodeMunch-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white)](vscode:mcp/install?%7B%22name%22%3A%20%22jcodemunch%22%2C%20%22command%22%3A%20%22uvx%22%2C%20%22args%22%3A%20%5B%22--from%22%2C%20%22https%3A//github.com/jgravelle/jcodemunch-mcp/releases/download/v1.108.27/jcodemunch_mcp-1.108.27-py3-none-any.whl%22%2C%20%22jcodemunch-mcp%22%5D%7D)
+[![Install in VS Code Insiders](https://img.shields.io/badge/VS_Code_Insiders-Install-24bfa5?style=for-the-badge&logo=visualstudiocode&logoColor=white)](vscode-insiders:mcp/install?%7B%22name%22%3A%20%22jcodemunch%22%2C%20%22command%22%3A%20%22uvx%22%2C%20%22args%22%3A%20%5B%22--from%22%2C%20%22https%3A//github.com/jgravelle/jcodemunch-mcp/releases/download/v1.108.27/jcodemunch_mcp-1.108.27-py3-none-any.whl%22%2C%20%22jcodemunch-mcp%22%5D%7D)
+[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_jCodeMunch-122122?style=for-the-badge&logo=cursor&logoColor=white)](cursor://anysphere.cursor-deeplink/mcp/install?name=jcodemunch&config=eyJjb21tYW5kIjogInV2eCIsICJhcmdzIjogWyItLWZyb20iLCAiaHR0cHM6Ly9naXRodWIuY29tL2pncmF2ZWxsZS9qY29kZW11bmNoLW1jcC9yZWxlYXNlcy9kb3dubG9hZC92MS4xMDguMjcvamNvZGVtdW5jaF9tY3AtMS4xMDguMjctcHkzLW5vbmUtYW55LndobCIsICJqY29kZW11bmNoLW1jcCJdfQ==)
+[![Claude Code](https://img.shields.io/badge/Claude_Code-CLI_install-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](#works-with)
+[![Codex CLI](https://img.shields.io/badge/Codex_CLI-Config_install-10a37f?style=for-the-badge&logo=openai&logoColor=white)](#works-with)
+
+Prefer the command line? Install straight from the repo (always the latest; requires `git`, builds from source):
+
+```
+pip install git+https://github.com/jgravelle/jcodemunch-mcp.git
+uvx --from git+https://github.com/jgravelle/jcodemunch-mcp.git jcodemunch-mcp
+```
+
+> **Note:** plain `pip install jcodemunch-mcp` / `uvx jcodemunch-mcp` is temporarily unavailable while the package is under PyPI admin review (appeal filed, [#308](https://github.com/jgravelle/jcodemunch-mcp/issues/308)). The buttons and commands above work normally.
+
 Quickstart - https://github.com/jgravelle/jcodemunch-mcp/blob/main/QUICKSTART.md
+
+A crapload of detailed info: http://jcodemunch.com/
+
+**Live OSS code-health observatory** — weekly six-axis health snapshots
+of Express, FastAPI, Gin, Pydantic, Django, Flask, NestJS, Cobra, and
+this very repo: https://jgravelle.github.io/jcodemunch-observatory/
 
 <!-- mcp-name: io.github.jgravelle/jcodemunch-mcp -->
 
 ## FREE FOR PERSONAL USE
 **Use it to make money, and Uncle J. gets a taste. Fair enough?** [details](#commercial-licenses)
-
----
-
-## Documentation
-
-| Doc | What it covers |
-|-----|----------------|
-| [QUICKSTART.md](QUICKSTART.md) | Zero-to-indexed in three steps |
-| [USER_GUIDE.md](USER_GUIDE.md) | Full tool reference, workflows, and best practices |
-| [AGENT_HOOKS.md](AGENT_HOOKS.md) | Agent hooks and prompt policies |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Internal design, storage model, and extension points |
-| [LANGUAGE_SUPPORT.md](LANGUAGE_SUPPORT.md) | Supported languages and parsing details |
-| [CONTEXT_PROVIDERS.md](CONTEXT_PROVIDERS.md) | dbt, Git, and custom context provider docs |
-| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Common issues and fixes |
 
 ---
 
@@ -45,15 +54,68 @@ Index once. Query cheaply. Keep moving.
 
 ---
 
+## Documentation
+
+| Doc | What it covers |
+|-----|----------------|
+| [QUICKSTART.md](QUICKSTART.md) | Zero-to-indexed in three steps |
+| [USER_GUIDE.md](USER_GUIDE.md) | Full tool reference, workflows, and best practices |
+| [AGENT_HOOKS.md](AGENT_HOOKS.md) | Agent hooks and prompt policies |
+| [CONFIGURATION.md](CONFIGURATION.md) | JSONC config file reference, migration from env vars |
+| [GROQ.md](GROQ.md) | Groq Remote MCP integration, deployment, gcm CLI |
+| [HEADLESS.md](HEADLESS.md) | Using jCodeMunch with `claude -p` (and the jragmunch CLI) |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Internal design, storage model, and extension points |
+| [LANGUAGE_SUPPORT.md](LANGUAGE_SUPPORT.md) | Supported languages and parsing details |
+| [CONTEXT_PROVIDERS.md](CONTEXT_PROVIDERS.md) | dbt, Git, and custom context provider docs |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Common issues and fixes |
+| [AGENT_INSTALL_UNIVERSAL.md](AGENT_INSTALL_UNIVERSAL.md) | Paste-and-go prompt for installing jCodemunch guidance into agent/IDE clients without a first-class `jcm install` target (Codex CLI, Cline, JetBrains AI, Aider, etc.). For Claude Code, Cursor, Windsurf, Continue — use `jcm install <client>` instead. |
+
+---
+## Compact output — the second token axis (MUNCH)
+
+Retrieval decides **what** to send. MUNCH decides **how to pack it**.
+
+Every tool response can be emitted in a purpose-built compact wire format
+instead of verbose JSON. Path prefixes are interned to short handles,
+homogeneous lists of dicts pack into single-character-tagged CSV rows, and
+per-column types are preserved so the decode is lossless.
+
+```python
+# any tool call accepts format=
+find_references(identifier="get_user", format="auto")
+# auto  — emit compact if savings ≥ 15%, otherwise JSON
+# compact — always compact
+# json    — never compact (back-compat passthrough)
+```
+
+Benchmark (v1.56.0): median **45.5%** bytes saved across 6 representative
+tools, peaks at **55.4%** on graph and outline responses. Full spec in
+[SPEC_MUNCH.md](SPEC_MUNCH.md); numbers and harness in
+[TOKEN_SAVINGS.md](TOKEN_SAVINGS.md).
+
+Encoding savings stack on top of retrieval savings — every byte off the wire
+is a byte the agent doesn't pay to read.
+
+---
+
 # jCodeMunch MCP
 
 ### Structured code retrieval for serious AI agents
+
+<!-- WHATSNEW:START -->
+#### What's new
+
+- **[v1.108.27](https://github.com/jgravelle/jcodemunch-mcp/releases/tag/v1.108.27)** (2026-05-30) — Windows UNC share-child indexing
+- **[v1.108.26](https://github.com/jgravelle/jcodemunch-mcp/releases/tag/v1.108.26)** (2026-05-29) — get_file_outline batch mode dropped all symbols
+- **[v1.108.25](https://github.com/jgravelle/jcodemunch-mcp/releases/tag/v1.108.25)** (2026-05-26) — secret-file detection: basename + secret-store dirs
+<!-- WHATSNEW:END -->
 
 ![License](https://img.shields.io/badge/license-dual--use-blue)
 ![MCP](https://img.shields.io/badge/MCP-compatible-purple)
 ![Local-first](https://img.shields.io/badge/local--first-yes-brightgreen)
 ![Polyglot](https://img.shields.io/badge/parsing-tree--sitter-9cf)
 ![jMRI](https://img.shields.io/badge/jMRI-Full-blueviolet)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20102349.svg)](https://doi.org/10.5281/zenodo.20102349)
 [![PyPI version](https://img.shields.io/pypi/v/jcodemunch-mcp)](https://pypi.org/project/jcodemunch-mcp/)
 [![PyPI - Python Version](https://img.shields.io/pypi/pyversions/jcodemunch-mcp)](https://pypi.org/project/jcodemunch-mcp/)
 
@@ -105,7 +167,7 @@ That means:
 
 It indexes your codebase once using tree-sitter, stores structured symbol metadata plus byte offsets into the original source, and retrieves exact implementations on demand instead of re-reading entire files over and over.
 
-Recent releases have made that retrieval workflow sharper and more useful in real engineering work, with BM25-based symbol search, fuzzy matching, semantic/hybrid search (opt-in, zero mandatory dependencies), query-driven token-budgeted context assembly (`get_ranked_context`), dead code detection (`find_dead_code`), untested symbol detection (`get_untested_symbols`), git-diff-to-symbol mapping (`get_changed_symbols`), architectural centrality ranking (`get_symbol_importance`, PageRank), blast-radius depth scoring with source snippets, context bundles with token budgets, AST-derived call graphs and call hierarchy traversal, decorator-aware search and filtering, hotspot detection (complexity x churn), dependency cycles and coupling metrics, session-aware routing (`plan_turn`, turn budgets, negative evidence), agent config auditing, complexity-based model routing (Agent Selector), enforcement hooks (PreToolUse/PostToolUse/PreCompact), dependency graphs, class hierarchy traversal, multi-symbol bundles, live watch-based reindexing, automatic Claude Code worktree discovery (`watch-claude`), auto-watch on demand (when `watch: true` in config, the server automatically indexes and watches any repo a tool is called against — ensuring fresh results from the first call), and trusted-folder access controls.
+Recent releases have made that retrieval workflow sharper and more useful in real engineering work, with BM25-based symbol search, fuzzy matching, semantic/hybrid search (opt-in, zero mandatory dependencies), query-driven token-budgeted context assembly (`get_ranked_context`), dead code detection (`find_dead_code`), untested symbol detection (`get_untested_symbols`), git-diff-to-symbol mapping (`get_changed_symbols`), architectural centrality ranking (`get_symbol_importance`, PageRank), cold-start orientation maps (`get_repo_map` — query-less, token-budgeted, signature-only repo overview ranked by PageRank), consolidation candidate detection (`find_similar_symbols` — multi-signal duplicate finder blending semantic embeddings, structural signature, and behavioral callee Jaccard; union-find clustering with verdict tiers and PageRank-based canonical-pick), cross-repo API contract surfacing (`get_group_contracts` — group of indexed repos in, ranked shared-symbol contracts out, each classified as de_facto_api / leaky_internal / dead_contract / version_skew with stability + breaking-change history + runtime hits), concrete-implementation discovery (`find_implementations` — multi-source resolution across LSP dispatch / class hierarchy / duck-typed / decorator-handler with confidence scoring), deletion preflight (`check_delete_safe` — composite verdict from importers + references + dead-code + runtime evidence + entry-point heuristics, with ranked blockers and recommended action), edit-safety preflight (`check_edit_safe` — the companion that answers "can I modify this," fusing signature impact, cyclomatic complexity, test-coverage presence, and runtime traffic into a verdict + recommended action), task-aware single-call context orchestration (`assemble_task_context` — natural-language task in, source-attributed context capsule out; auto-classifies into one of six intents with explainable keyword matching, auto-extracts anchor symbols from the task, runs the intent-appropriate sub-tool sequence end-to-end under one token budget), blast-radius depth scoring with source snippets, context bundles with token budgets, AST-derived call graphs and call hierarchy traversal, decorator-aware search and filtering, hotspot detection (complexity x churn), dependency cycles and coupling metrics, session-aware routing (`plan_turn`, turn budgets, negative evidence), agent config auditing, complexity-based model routing (Agent Selector), enforcement hooks (PreToolUse/PostToolUse/PreCompact), dependency graphs, class hierarchy traversal, multi-symbol bundles, live watch-based reindexing, automatic Claude Code worktree discovery (`watch-claude`), registry-wide auto-reindexing with one-command login-service install (`watch-all` + `watch-install` / `watch-uninstall` / `watch-status`; also exposed as MCP tool `get_watch_status`), auto-watch on demand (when `watch: true` in config, the server automatically indexes and watches any repo a tool is called against — ensuring fresh results from the first call), trusted-folder access controls, edit-ready refactoring plans (`plan_refactoring`) for rename, move, extract, and signature change operations, symbol provenance archaeology (`get_symbol_provenance` — full git lineage, semantic commit classification, evolution narrative), unified PR risk profiling (`get_pr_risk_profile` — composite risk score fusing blast radius, complexity, churn, test gaps, and volume), automatic response secret redaction (AWS/GCP/Azure/JWT/GitHub tokens scrubbed before reaching the LLM context window), and cross-language AST pattern matching (`search_ast` — 10 preset anti-pattern detectors + custom mini-DSL for structural queries like `call:*.unwrap`, `string:/password/i`, `nesting:5+`; works across all 70+ languages with universal node-type mapping).
 
 ---
 
@@ -183,15 +245,43 @@ Send the model the code it needs, not 1,500 lines of collateral damage.
 
 ### Structural queries native tools can't answer
 
-`find_importers` tells you what imports a file. `get_blast_radius` tells you what breaks if you change a symbol, with depth-weighted risk scores and optional source snippets. `get_class_hierarchy` traverses inheritance chains. `get_call_hierarchy` traces callers and callees N levels deep using AST-derived call graphs, with optional LSP-enriched dispatch resolution for interface/trait method calls. `find_dead_code` finds symbols and files unreachable from any entry point. `get_untested_symbols` finds functions with no evidence of test-file reachability — the intersection of import-graph analysis and test-file detection. `get_changed_symbols` maps a git diff to the exact symbols that were added, modified, or removed. `get_symbol_importance` ranks your codebase by architectural centrality using PageRank on the import graph. `get_hotspots` surfaces the riskiest code by combining complexity with git churn. `get_dependency_cycles` detects circular imports. `get_coupling_metrics` measures module coupling and instability. These are not "faster grep" — they are questions grep cannot answer at all.
+`find_importers` tells you what imports a file. `get_blast_radius` tells you what breaks if you change a symbol, with depth-weighted risk scores and optional source snippets. `get_class_hierarchy` traverses inheritance chains. `get_call_hierarchy` traces callers and callees N levels deep using AST-derived call graphs, with optional LSP-enriched dispatch resolution for interface/trait method calls. `find_dead_code` finds symbols and files unreachable from any entry point. `get_untested_symbols` finds functions with no evidence of test-file reachability — the intersection of import-graph analysis and test-file detection. `get_changed_symbols` maps a git diff to the exact symbols that were added, modified, or removed. `get_symbol_importance` ranks your codebase by architectural centrality using PageRank on the import graph. `get_hotspots` surfaces the riskiest code by combining complexity with git churn. `get_dependency_cycles` detects circular imports. `get_coupling_metrics` measures module coupling and instability. `get_tectonic_map` discovers the logical module topology by fusing three coupling signals (imports, shared references, git co-churn) — revealing hidden module boundaries, misplaced files, and god-module risk without any configuration. `get_signal_chains` traces how external signals (HTTP requests, CLI commands, scheduled tasks, events) propagate through the codebase via the call graph — discovery mode maps all entry-point-to-leaf pathways and reports orphan symbols, lookup mode tells you which user-facing chains a specific symbol participates in (e.g. "validate_email sits on POST /api/users and cli:import-users"). These are not "faster grep" — they are questions grep cannot answer at all.
 
 ### Agent config hygiene
 
 `audit_agent_config` scans your CLAUDE.md, .cursorrules, copilot-instructions.md, and other agent config files for token waste: per-file token cost, stale symbol references (cross-referenced against the index — catches renamed or deleted functions), dead file paths, redundancy between global and project configs, bloat, and scope leaks. No other tool can tell you "line 15 references a function that was renamed three weeks ago."
 
+### Symbol provenance and PR risk profiling
+
+`get_symbol_provenance` is git archaeology: given a symbol, it traces every commit that touched it, classifies each into semantic categories (creation, bugfix, refactor, feature, perf, rename, revert), extracts commit intent, and generates a human-readable narrative explaining who created it, why, and how it evolved. `get_pr_risk_profile` produces a unified risk assessment for a branch or PR — one call fuses blast radius, complexity, churn, test gaps, and change volume into a composite risk score (0.0–1.0) with actionable recommendations. All responses are automatically scanned for leaked credentials (AWS keys, JWTs, GCP service accounts, etc.) and redacted before reaching the LLM.
+
+### Cross-language AST pattern matching
+
+`search_ast` brings structural code analysis to every language jCodeMunch indexes — write one query, match across all 70+ languages. **Preset anti-patterns** detect common problems without any configuration: `empty_catch` (silently swallowed errors), `bare_except` (catch-all handlers), `deeply_nested` (5+ control-flow levels), `nested_loops` (O(n³)+ performance risk), `god_function` (100+ line functions), `eval_exec` (injection-risk dynamic execution), `hardcoded_secret` (credential patterns in strings), `todo_fixme` (unfinished work markers), `magic_number` (unexplained numeric constants), and `reassigned_param` (overwritten function parameters). Run `category='all'` for a full sweep, or focus on `security`, `error_handling`, `complexity`, `performance`, or `maintenance`. **Custom queries** use a mini-DSL: `call:*.unwrap` (find method calls by glob), `string:/password/i` (regex over string literals), `comment:/TODO/i` (regex in comments), `nesting:5+`, `loops:3+`, `lines:80+` (threshold queries). Every match is attributed to its enclosing indexed symbol with complexity metadata — so you can see not just *where* the problem is, but *how bad* the surrounding function already is.
+
+### Multi-axis constraint queries
+
+`winnow_symbols` composes signals that every other tool exposes separately — kind, complexity, decorator, direct call references, file glob, name regex, git churn, and PageRank importance — into a single AND-intersected query. Agents stop making four or five calls and merging results by hand: "functions that call `db.Exec`, cyclomatic > 10, churned in the last 30 days, ranked by importance" resolves in one round trip. Supported axes expose their own operator set (`eq`, `in`, `matches`, `contains`, numeric comparisons); the window for churn-based filters is per-criterion. Results include per-symbol importance, complexity, and churn scores so the agent can explain *why* each survivor made the cut.
+
 ### Better engineering workflows
 
 Useful for onboarding, debugging, refactoring, impact analysis, and exploring unfamiliar repos without brute-force file reading.
+
+### Refactoring Planner
+
+`plan_refactoring` generates exact edit-ready instructions for rename, move, extract, and
+signature change operations. Returns `{old_text, new_text}` blocks compatible with any editor's
+find-and-replace, plus import rewrites, collision detection, new file generation, and multi-file coordination.
+
+### Calibrated retrieval signals (v1.74.0+ telemetry initiative)
+
+Every retrieval result now ships with three machine-readable health signals so agents can stop guessing whether to trust the response:
+
+- **`_meta.confidence`** — calibrated 0–1 score combining top-1/top-2 score gap, top-1 strength, identity-match presence, and freshness. Lets an agent gate follow-up `get_symbol_source` calls on a single number.
+- **`_freshness ∈ {fresh, edited_uncommitted, stale_index}`** on every result entry, plus a `_meta.freshness` summary. Derived from index SHA vs `git rev-parse HEAD` and per-file mtime checks.
+- **Per-tool latency telemetry** (`p50/p95/max/error_rate`) exposed via `get_session_stats.latency_per_tool` and the `analyze_perf` tool. Optional SQLite sink (`~/.code-index/telemetry.db`) for cross-session analysis.
+
+The `tune_weights` tool reads the persistent ranking ledger and learns per-repo retrieval weights (saved to `~/.code-index/tuning.jsonc`). `check_embedding_drift` pins a 16-string canary to detect silent provider model changes. `benchmarks/replay/` provides a CI-friendly retrieval-quality regression gate (nDCG/MRR/Recall) that every release runs against.
 
 ### Local-first speed
 
@@ -217,6 +307,13 @@ So when the agent wants a symbol, jCodeMunch can fetch the exact source directly
 
 ## Start fast
 
+> **PyPI review in progress:** plain `pip install jcodemunch-mcp` /
+> `uvx jcodemunch-mcp` (and the `[extra]` variants) won't resolve while the
+> package is under PyPI admin review ([#308](https://github.com/jgravelle/jcodemunch-mcp/issues/308)).
+> Wherever a step below uses the bare name, substitute the GitHub-release wheel
+> or `git+https` install from the [top of this README](#one-click-installs). Every
+> other step is unchanged.
+
 > **Ubuntu 24.04+ / Debian 12+:** System Python is externally managed (PEP 668).
 > Use `pipx install jcodemunch-mcp` or `uv tool install jcodemunch-mcp` instead
 > of bare `pip install`.
@@ -229,6 +326,19 @@ jcodemunch-mcp init
 ```
 
 `init` auto-detects your MCP clients (Claude Code, Claude Desktop, Cursor, Windsurf, Continue), writes their config entries, installs the CLAUDE.md prompt policy so your agent actually uses jCodeMunch, optionally installs enforcement hooks (PreToolUse read guard + PostToolUse auto-reindex + PreCompact session snapshot), optionally indexes your project, and audits your agent config files for token waste. Run `jcodemunch-mcp init --help` for all flags.
+
+> **Prefer a one-line CLAUDE.md?** From v1.71.0 the server exposes a
+> `jcodemunch_guide` tool that returns the same policy snippet `claude-md
+> --generate` prints — with the running version embedded. Keep this single
+> line in your CLAUDE.md / AGENT.md and the guide always matches the installed
+> server:
+>
+> ```markdown
+> Call the jcodemunch_guide tool and strictly follow its instructions.
+> ```
+>
+> The tool is force-included, so it can't be hidden by `disabled_tools` or
+> tier filtering.
 
 For non-interactive CI or scripting:
 
@@ -265,13 +375,67 @@ pip install jcodemunch-mcp
 > just get shorter descriptions). Run `jcodemunch-mcp config --check` to verify
 > your provider is installed and working.
 
+<details>
+<summary><strong>Extras matrix — system surfaces each extra pulls in</strong></summary>
+
+Most extras are pure-Python and self-contained. A few pull libraries that touch
+system surfaces worth noting for managed-endpoint and SOC 2 / HIPAA-adjacent
+deployments. For the base package alone, none of these surfaces are introduced.
+
+| Extra | Transitive dependencies of note | System surfaces |
+|---|---|---|
+| (base, no extra) | none | none |
+| `[local-embed]` | `onnxruntime` | local CPU inference (no network after model download); model fetched on first run |
+| `[anthropic]` | `anthropic` SDK | outbound HTTPS to `api.anthropic.com` when AI summaries are enabled |
+| `[gemini]` | `google-generativeai` | outbound HTTPS to Google AI endpoints when AI summaries are enabled |
+| `[openai]` | `openai` SDK | outbound HTTPS to `api.openai.com` (or `OPENAI_API_BASE`) when AI summaries are enabled |
+| `[groq]` | `openai` SDK | outbound HTTPS to Groq endpoints; used by the `gcm` CLI and speedreview Action |
+| `[groq-voice]` | `sounddevice`, `numpy` | **microphone access** — `sounddevice.InputStream` opens the system audio device when the voice path is invoked |
+| `[groq-explain]` | `Pillow` | image decode / re-encode of attached screenshots |
+| `[all]` | union of all the above | union of all surfaces above, including microphone (`[groq-voice]`) and image libraries (`[groq-explain]`) |
+
+For managed-endpoint deployments where microphone access on developer machines
+is policy-restricted (HIPAA, SOC 2, finance), pin to the base package or to the
+specific provider extras you need. The voice and explain paths are opt-in
+features, not part of the core MCP server functionality, and `[all]` is the
+only extra that bundles them together.
+
+</details>
+
 #### 2. Add it to your MCP client
 
-If you’re using Claude Code:
+If you’re using Claude Code, pick whichever matches what you installed in step 1.
+
+**Pip install (simplest, what most people do):**
 
 ```bash
-claude mcp add jcodemunch uvx jcodemunch-mcp
+claude mcp add -s user jcodemunch jcodemunch-mcp
 ```
+
+The `-s user` flag registers it at user scope so it's available in every
+project. Without it, the registration is project-local and you'll see it
+missing the next time you `cd` elsewhere. If `jcodemunch-mcp` isn't found
+on PATH (common on Windows where `pip install --user` installs to
+`AppData\Roaming\Python\PythonXYZ\Scripts\`), use the absolute path:
+
+```bash
+# Windows
+claude mcp add -s user jcodemunch "C:\Users\YOU\AppData\Roaming\Python\Python312\Scripts\jcodemunch-mcp.exe"
+# macOS/Linux — check `which jcodemunch-mcp` first
+claude mcp add -s user jcodemunch "$(which jcodemunch-mcp)"
+```
+
+**uvx (no pip install required, but uv must be on PATH):**
+
+```bash
+claude mcp add -s user jcodemunch uvx jcodemunch-mcp
+```
+
+> **`'uvx' is not recognized` (Windows / Cursor / any client)?** `uvx` ships with [uv](https://docs.astral.sh/uv/). Install it with `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`, then **fully restart your editor** so it picks up the new PATH. To skip uv entirely: `python -m pip install` the package and launch with `command: "python"`, `args: ["-m", "jcodemunch_mcp"]` instead.
+
+If `/mcp` reports `failed` with no reason, run `claude --mcp-debug` or
+check `%USERPROFILE%\AppData\Roaming\Claude\logs\mcp*.log` — the `/mcp`
+summary hides the actual error.
 
 If you’re using **Paperclip** (the multi-agent orchestration platform), add a `.mcp.json` to your workspace root:
 
@@ -329,6 +493,114 @@ Free packs require no license. Licensed packs require a [jCodeMunch license](htt
 
 ---
 
+## Groq Integration
+
+Use jCodeMunch as a remote MCP tool with [Groq's](https://groq.com) ultra-fast inference — answer codebase questions in seconds with zero local setup.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="YOUR_GROQ_KEY", base_url="https://api.groq.com/openai/v1")
+
+response = client.responses.create(
+    model="llama-3.3-70b-versatile",
+    input="What does parse_file do in jgravelle/jcodemunch-mcp?",
+    tools=[{
+        "type": "mcp",
+        "server_label": "jcodemunch",
+        "server_url": "https://YOUR_JCODEMUNCH_URL",
+        "headers": {"Authorization": "Bearer YOUR_TOKEN"},
+        "server_description": "Code intelligence via tree-sitter AST parsing.",
+        "require_approval": "never",
+    }],
+)
+```
+
+Groq handles MCP tool discovery and execution server-side — one API call, no orchestration needed.
+
+Self-host with Docker + Caddy for auto-TLS:
+
+```bash
+DOMAIN=mcp.example.com JCODEMUNCH_HTTP_TOKEN=secret docker compose up -d
+```
+
+See **[GROQ.md](GROQ.md)** for the full tutorial: allowed-tools presets, model recommendations, deployment options, and validation scripts.
+
+### speedreview — AI Code Review GitHub Action
+
+Get a structured PR review in under 5 seconds:
+
+```yaml
+# .github/workflows/speedreview.yml
+- uses: jgravelle/jcodemunch-mcp/speedreview@v1.108.27
+  with:
+    groq_api_key: ${{ secrets.GROQ_API_KEY }}
+```
+
+For stricter supply-chain hygiene, pin to the tag's commit SHA instead of the
+tag itself (`git ls-remote https://github.com/jgravelle/jcodemunch-mcp refs/tags/v1.108.27`).
+The action installs pinned package versions by default and exposes
+`jcodemunch_version` / `openai_version` inputs for override.
+
+See **[speedreview/README.md](speedreview/README.md)** for full setup and configuration.
+
+### gcm — Codebase Q&A CLI
+
+Ask any question about any codebase. Get an answer in under 3 seconds.
+
+```bash
+pip install jcodemunch-mcp[groq]
+export GROQ_API_KEY=gsk_...
+
+# Ask about a GitHub repo (auto-indexes on first use)
+gcm "how does authentication work?" --repo pallets/flask
+
+# Ask about the current directory
+gcm "where are the API routes defined?"
+
+# Interactive chat mode
+gcm --chat --repo facebook/react
+
+# Use the fast 8B model
+gcm "what does parse_file do?" --fast
+```
+
+Combines jCodeMunch's token-efficient retrieval (BM25 + PageRank) with Groq's 280+ tok/s inference for near-instant answers. See `gcm --help` for all options.
+
+### gcm --voice — Voice-to-Codebase
+
+Speak a question, hear the answer. Full audio loop: Whisper STT → retrieval → LLM → Orpheus TTS.
+
+```bash
+pip install jcodemunch-mcp[groq-voice]
+
+# Voice conversation with a codebase
+gcm --voice --repo pallets/flask
+
+# Press Enter to start recording, Enter again to stop
+# Or type a question directly as text fallback
+```
+
+Push-to-talk via Enter key. Caps answers to ~100 words for natural spoken delivery. Requires a microphone.
+
+### gcm explain — Auto Repo Explainer
+
+Generate a narrated explainer video for any codebase in a single command.
+
+```bash
+pip install jcodemunch-mcp[groq-explain]
+
+# Generate a 60-second narrated explainer
+gcm explain --repo pallets/flask -o flask-explainer.mp4
+
+# With verbose timing
+gcm explain --repo facebook/react -v
+```
+
+Pipeline: repo structure → LLM narration script → Orpheus TTS → Pillow slides → FFmpeg MP4. Requires FFmpeg on PATH.
+
+---
+
 ## Configuration
 
 Settings are controlled by a JSONC config file (`config.jsonc`) with env var fallbacks for backward compatibility. Defaults are chosen so that a fresh install works without any configuration.
@@ -356,12 +628,52 @@ Project config merges over global config — closest to the work wins.
 
 | Config key | What it controls | Typical savings |
 |-----------|-----------------|----------------|
-| `disabled_tools` | Remove tools from schema entirely | ~100–400 tokens/tool |
+| `tool_profile` | `"core"` (16 tools), `"standard"` (51), `"full"` (62, default) | ~5-6k tokens (core) |
+| `compact_schemas` | Strip rarely-used advanced params from schemas | ~1-2k tokens |
+| `disabled_tools` | Remove individual tools from schema entirely | ~100–400 tokens/tool |
 | `languages` | Shrink language enum + gate features | ~2–86 tokens/turn |
 | `meta_fields` | Filter `_meta` response fields | ~50–150 tokens/call |
 | `descriptions` | Control description verbosity | ~0–600 tokens/turn |
 
+**Recommended for context-conscious setups:** `"tool_profile": "core", "compact_schemas": true` reduces the schema footprint from ~11.5k tokens to ~4k tokens.
+
 See the full template for all available keys. Run `jcodemunch-mcp config --init` to generate one.
+
+### Tool Tiering
+
+jcodemunch-mcp exposes 60+ tools. On request-capped plans, having all of them visible to small models causes primitive-preference bias (many `search → read → search → read` cycles instead of one `get_context_bundle`). The server mitigates this by narrowing the exposed tool list per the running model.
+
+#### Tiers (configurable)
+
+Three tiers ship with sensible defaults, fully editable in `config.jsonc`:
+
+- `core` (16 tools): indexing, search, retrieval. Recommended for Haiku / small local models.
+- `standard` (51 tools): core + analytics / architecture / quality. Recommended for Sonnet / GPT-4o class.
+- `full` (all 62 tools): no filter. Recommended for Opus / o1 / frontier models.
+
+Edit `tool_tier_bundles.core` / `tool_tier_bundles.standard` in your `config.jsonc` to add or remove tools from each tier.
+
+#### Runtime switching (opt-in, zero extra requests)
+
+Runtime tier switching is **off by default**. To enable it, set in `config.jsonc`:
+
+```jsonc
+"adaptive_tiering": true
+```
+
+When on, `plan_turn` — already the opening-move tool — accepts an optional `model` parameter that switches the session tier as a side effect, with **no extra MCP request**:
+
+```
+plan_turn(repo="...", query="...", model="claude-haiku-4-5")
+```
+
+The server resolves the model to a tier via `model_tier_map` in config (fuzzy matching: normalizes the id, then exact → glob → substring → `*` → `full` fallback). Subsequent `tools/list` calls return only the narrowed set.
+
+When `adaptive_tiering` is false, `plan_turn(model=...)` and `announce_model(...)` accept their arguments but do not switch the tier — the static `tool_profile` continues to drive the exposed tools. `set_tool_tier(tier=...)` remains honored either way because it's an explicit user call, not automatic behavior.
+
+#### `disabled_tools` precedence
+
+`disabled_tools` applies **after** tier filtering. A tool listed in both a tier bundle and `disabled_tools` will not be exposed. The server logs a `WARNING` on startup and `jcodemunch-mcp config --check` prints a `WARN:` row if this happens.
 
 ### Architecture layer enforcement (`architecture.layers`)
 
@@ -455,6 +767,94 @@ The cases where it doesn't help: edits that genuinely require understanding the 
 Start with **[QUICKSTART.md](QUICKSTART.md)** for the fastest setup path.
 
 Then index a repo, ask your agent what it has indexed, and have it retrieve code by symbol instead of reading entire files. That is where the savings start.
+
+## Works with
+
+jCodeMunch is an MCP server — it plugs into **every major agent and IDE that speaks MCP**:
+
+**Claude Code · Claude Desktop · Cursor · Windsurf · Codex CLI · Continue · Cline · Roo Code · Zed · Goose · Hermes Agent · Paperclip** — and more.
+
+> **During the PyPI review ([#308](https://github.com/jgravelle/jcodemunch-mcp/issues/308)):**
+> any `uvx jcodemunch-mcp` or `command: uvx, args: ["jcodemunch-mcp"]` entry in the
+> table below must point at the GitHub-release wheel instead, e.g.
+> `uvx --from <wheel-url> jcodemunch-mcp`. The current wheel URL is at the
+> [top of this README](#one-click-installs).
+
+Tested configurations:
+
+| Platform | Config |
+|----------|--------|
+| **Claude Code / Claude Desktop** | `jcodemunch-mcp init` (auto-detects and patches config) |
+| **Cursor / Windsurf / Continue** | `jcodemunch-mcp init` or manual `mcp.json` |
+| **OpenAI Codex CLI** | Add `[mcp_servers.jcodemunch]` block to `~/.codex/config.toml` (see below) |
+| **Cline / Roo Code** | Add via the MCP marketplace UI or paste `command: uvx`, `args: ["jcodemunch-mcp"]` |
+| **Zed** | Add to `settings.json` under `context_servers` |
+| **Goose (Block)** | `goose configure` → Add Extension → command `uvx jcodemunch-mcp` |
+| **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** | Add to `~/.hermes/config.yaml` — see [skill](https://github.com/NousResearch/hermes-agent/pull/10413) |
+| **Paperclip** | `.mcp.json` at workspace root (auto-detected) |
+| **Any other MCP client** | stdio: `jcodemunch-mcp`, HTTP: `jcodemunch-mcp serve --transport sse` |
+| **VS Code (any MCP client)** | Install the [jCodeMunch VS Code extension](https://marketplace.visualstudio.com/items?itemName=jgravelle.jcodemunch-mcp-vscode) for on-save auto-reindex under Copilot Chat / Continue / Cline — closes the staleness gap when the host doesn't fire PostToolUse hooks |
+| **GitHub Copilot CLI / cloud agent** | `jcodemunch-mcp init --copilot-hooks` writes `.github/hooks/hooks.json` with a postToolUse rule for auto-reindex |
+
+<details>
+<summary>Codex CLI config</summary>
+
+**Recommended (pre-installed binary, no `uvx`).** Codex's rmcp transport
+is strict about the first JSON-RPC frame on stdout. `uvx`'s install
+chatter on first run can poison the handshake, which historically
+manifests as a silent multi-hour hang. Install the package into a
+project venv and point Codex at the resolved binary directly:
+
+```bash
+python3 -m venv .venv
+# During the PyPI review (#308) install from the repo; revert to
+# `-U jcodemunch-mcp` once the package is back on PyPI.
+.venv/bin/pip install -U "git+https://github.com/jgravelle/jcodemunch-mcp.git"
+.venv/bin/jcodemunch-mcp --help   # confirm the binary resolves
+```
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.jcodemunch]
+command = "/absolute/path/to/.venv/bin/jcodemunch-mcp"
+# (no args required)
+```
+
+If the handshake still doesn't complete, set
+`JCODEMUNCH_HANDSHAKE_TIMEOUT=5` (the default) and watch stderr — v1.82.1+
+emits a one-line hint when the client doesn't call any handler within
+the window.
+
+**Note for `codex review --background` and other non-interactive runs.**
+Codex's MCP elicitation/approval system can silently *decline* tool
+calls to unrecognised servers in non-interactive mode (visible in
+`~/.codex/logs_2.sqlite` as `ResolveElicitation { decision: Decline }`
+with no chatter on the server side). This is a Codex-side concern, not
+a jcodemunch one — track upstream
+[here](https://github.com/openai/codex) for the right per-server
+auto-approve key. Interactive `codex` runs are unaffected.
+
+**Legacy `uvx` config** (kept for reference; works on tolerant clients,
+not recommended for Codex):
+
+```toml
+[mcp_servers.jcodemunch]
+command = "uvx"
+args = ["jcodemunch-mcp"]
+```
+</details>
+
+<details>
+<summary>Hermes Agent config</summary>
+
+```yaml
+# ~/.hermes/config.yaml
+mcp_servers:
+  jcodemunch:
+    command: "uvx"
+    args: ["jcodemunch-mcp"]
+```
+</details>
 
 ## Star History
 

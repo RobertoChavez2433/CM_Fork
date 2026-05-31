@@ -10,6 +10,7 @@ import jsonschema
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -52,26 +53,366 @@ _CANONICAL_TOOL_NAMES: tuple[str, ...] = (
     # Search & Retrieval
     "search_symbols", "get_symbol_source", "get_context_bundle",
     "get_file_content", "search_text", "search_columns", "get_ranked_context",
+    "assemble_task_context",
     # Relationships
     "find_importers", "find_references", "check_references",
     "get_dependency_graph", "get_class_hierarchy", "get_related_symbols",
     "get_call_hierarchy",
     # Impact & Safety
-    "get_blast_radius", "check_rename_safe", "get_impact_preview",
-    "get_changed_symbols",
+    "get_blast_radius", "check_rename_safe", "check_delete_safe", "check_edit_safe",
+    "get_impact_preview", "get_changed_symbols", "plan_refactoring",
+    "get_symbol_provenance", "get_pr_risk_profile",
+    # Symbol navigation
+    "find_implementations",
     # Architecture
     "get_dependency_cycles", "get_coupling_metrics", "get_layer_violations",
-    "get_extraction_candidates", "get_cross_repo_map",
+    "get_extraction_candidates", "get_cross_repo_map", "get_group_contracts",
+    "get_tectonic_map", "get_signal_chains",
+    "render_diagram", "get_project_intel", "list_workspaces",
     # Quality & Metrics
     "get_symbol_complexity", "get_churn_rate", "get_hotspots",
-    "get_repo_health", "get_symbol_importance", "find_dead_code",
-    "get_dead_code_v2", "get_untested_symbols",
+    "get_repo_health", "get_symbol_importance", "get_repo_map", "find_dead_code",
+    "get_dead_code_v2", "get_untested_symbols", "find_similar_symbols", "search_ast",
     # Diffs & Embeddings
     "get_symbol_diff", "embed_repo",
     # Utilities
     "get_session_stats", "get_session_context", "get_session_snapshot", "plan_turn", "register_edit", "invalidate_cache", "test_summarizer",
-    "audit_agent_config",
+    "audit_agent_config", "get_watch_status", "analyze_perf", "tune_weights", "check_embedding_drift",
+    # Agent stand-up briefing
+    "digest",
+    # Health-radar diff (PR-time diff-grade reports)
+    "diff_health_radar",
+    # Per-file risk (powers VS Code gutter)
+    "get_file_risk",
+    # Runtime tier switching
+    "set_tool_tier", "announce_model",
+    # Composite retrieval
+    "winnow_symbols",
+    # Runtime trace ingest + analytics (Phases 1-6)
+    "import_runtime_signal",
+    "get_runtime_coverage",
+    "find_hot_paths",
+    "find_unused_paths",
+    "get_redaction_log",
+    # Self-guide (force-included; lets one-line CLAUDE.md pull full policy on demand)
+    "jcodemunch_guide",
 )
+
+# --------------------------------------------------------------------------- #
+# Tool profiles: tiered sets for controlling context budget.                   #
+# core ⊂ standard ⊂ full.  Config key: tool_profile (default "full").         #
+# --------------------------------------------------------------------------- #
+_TOOL_TIER_CORE: frozenset[str] = frozenset({
+    # Indexing
+    "index_repo", "index_folder", "index_file",
+    # Discovery
+    "list_repos", "resolve_repo", "get_repo_outline",
+    "get_file_tree", "get_file_outline",
+    # Search & Retrieval
+    "search_symbols", "get_symbol_source", "get_file_content",
+    "search_text", "get_context_bundle", "get_ranked_context",
+    "assemble_task_context",
+    # Relationships
+    "find_importers", "find_references",
+})
+
+_TOOL_TIER_STANDARD: frozenset[str] = _TOOL_TIER_CORE | frozenset({
+    # Indexing extras
+    "summarize_repo", "embed_repo",
+    "import_runtime_signal", "get_runtime_coverage", "find_hot_paths", "find_unused_paths",
+    "get_redaction_log",
+    # Discovery extras
+    "suggest_queries", "search_columns",
+    # Relationships
+    "check_references", "get_dependency_graph",
+    "get_class_hierarchy", "get_related_symbols", "get_call_hierarchy",
+    # Impact & Safety
+    "get_blast_radius", "check_rename_safe", "check_delete_safe", "check_edit_safe",
+    "get_impact_preview", "get_changed_symbols", "get_symbol_diff",
+    "get_symbol_provenance", "get_pr_risk_profile",
+    # Symbol navigation
+    "find_implementations",
+    # Quality & Metrics
+    "get_symbol_complexity", "get_churn_rate", "get_hotspots",
+    "get_symbol_importance", "get_repo_map", "find_dead_code", "get_dead_code_v2",
+    "get_untested_symbols", "find_similar_symbols",
+    "get_repo_health", "search_ast", "winnow_symbols",
+    # Architecture
+    "get_dependency_cycles", "get_coupling_metrics", "get_layer_violations",
+    "get_cross_repo_map", "get_group_contracts",
+    "get_tectonic_map", "get_signal_chains",
+    "render_diagram", "get_project_intel", "list_workspaces",
+    # Utilities
+    "invalidate_cache", "get_watch_status", "analyze_perf", "tune_weights", "check_embedding_drift",
+    # Agent stand-up briefing
+    "digest",
+    # Health-radar diff
+    "diff_health_radar",
+    # Per-file risk (powers VS Code gutter)
+    "get_file_risk",
+})
+
+# full = everything (no filter applied)
+
+_PROFILE_TIERS: dict[str, frozenset[str] | None] = {
+    "core": _TOOL_TIER_CORE,
+    "standard": _TOOL_TIER_STANDARD,
+    "full": None,  # None = no filtering
+}
+
+# Tools that survive tier filtering (always visible in core/standard tiers).
+# jcodemunch_guide is included so a one-line CLAUDE.md keeps working at any tier.
+_ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset({"set_tool_tier", "announce_model", "jcodemunch_guide"})
+
+# Subset of _ALWAYS_PRESENT_TOOLS that ALSO survives disabled_tools. These are
+# runtime tier controls — disabling them would lock the user out of switching
+# tiers in-session. jcodemunch_guide is intentionally NOT in this set (issue
+# #298): it's a documentation snippet, not a control surface, so users who
+# explicitly list it in disabled_tools should be honored.
+_UNDISABLEABLE_TOOLS: frozenset[str] = frozenset({"set_tool_tier", "announce_model"})
+
+# --- Runtime session tier state -------------------------------------------- #
+import threading
+import uuid
+import weakref
+from typing import Any, Hashable
+
+# Tier overrides are keyed by MCP session identity so concurrent HTTP clients
+# don't clobber each other. Stdio and tests have no active session; they land
+# on the "__default__" sentinel, preserving pre-v1.61 single-session semantics.
+#
+# Earlier versions used an LRU-capped OrderedDict keyed by id(session). That
+# had two bugs (audit findings F2 + F3):
+#   F2: id() is reused after GC, so a freed session's tier could be inherited
+#       by a freshly-allocated replacement at the same address.
+#   F3: LRU eviction silently reset a live session's tier to config default.
+# Both are fixed by keying on a per-session UUID tracked in a WeakKeyDict;
+# entries disappear exactly when the session object is collected, and there
+# is no cap to evict from.
+_SESSION_TIER_DEFAULT_KEY: Hashable = "__default__"
+_session_tier_overrides: dict[Hashable, str] = {}
+_session_tier_lock = threading.Lock()
+
+# Maps a live session object → a stable uuid used as the dict key above.
+# WeakKeyDictionary drops entries automatically when the session is freed,
+# and the matching override entry is purged lazily via the finalizer below.
+_session_uuid: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+
+
+def _session_key() -> Hashable:
+    """Return a stable hashable key for the active MCP session.
+
+    Priority:
+      1. `session.session_id` if the MCP library exposes one (HTTP transport).
+      2. A per-process UUID tracked in a WeakKeyDictionary keyed by the
+         session object. Survives for the lifetime of the session and
+         disappears with it — no id() reuse after GC (F2), no LRU eviction
+         required (F3).
+      3. The default sentinel when there is no active session (stdio/tests).
+    """
+    session = _get_mcp_session()
+    if session is None:
+        return _SESSION_TIER_DEFAULT_KEY
+    sid = getattr(session, "session_id", None)
+    if isinstance(sid, str) and sid:
+        return sid
+    try:
+        existing = _session_uuid.get(session)
+        if existing is not None:
+            return existing
+        new_uuid = uuid.uuid4().hex
+        _session_uuid[session] = new_uuid
+        # When the session is GC'd, remove its override entry too so the
+        # dict doesn't grow unbounded with stale keys.
+        weakref.finalize(session, _drop_override, new_uuid)
+        return new_uuid
+    except TypeError:
+        # Session object isn't weakref-able — fall back to id(). Known to
+        # be risky after GC but there's no safer hashable available here.
+        return id(session)
+
+
+def _drop_override(key: Hashable) -> None:
+    with _session_tier_lock:
+        _session_tier_overrides.pop(key, None)
+
+
+def _set_session_tier(tier: str | None) -> None:
+    """Atomically set (or clear, when tier is None) the active session's override."""
+    key = _session_key()
+    with _session_tier_lock:
+        if tier is None:
+            _session_tier_overrides.pop(key, None)
+            return
+        _session_tier_overrides[key] = tier
+
+
+def _reset_session_tiers() -> None:
+    """Clear every session's tier override. Test helper."""
+    with _session_tier_lock:
+        _session_tier_overrides.clear()
+    _session_uuid.clear()
+
+
+def _effective_profile() -> str:
+    """Return the active tier, preferring the session override over config."""
+    key = _session_key()
+    with _session_tier_lock:
+        override = _session_tier_overrides.get(key)
+    if override is not None:
+        return override
+    return config_module.get("tool_profile", "full") or "full"
+
+
+def _resolve_tier_bundle(profile: str) -> frozenset[str] | None:
+    """Return the set of tool names allowed for the given profile.
+
+    Reads from config['tool_tier_bundles'] first, falls back to baked-in
+    _TOOL_TIER_CORE / _TOOL_TIER_STANDARD constants if the config key is
+    missing or malformed. 'full' returns None (no filter).
+    """
+    if profile == "full":
+        return None
+    bundles = config_module.get("tool_tier_bundles") or {}
+    if isinstance(bundles, dict) and isinstance(bundles.get(profile), list):
+        return frozenset(bundles[profile])
+    # Fallback to constants.
+    return _PROFILE_TIERS.get(profile)
+
+
+async def _emit_tools_list_changed() -> None:
+    """Send notifications/tools/list_changed to the client, best-effort.
+
+    No-op if the transport / SDK does not support it.
+    """
+    session = _get_mcp_session(server)
+    if session is None:
+        logger.debug("tools/list_changed skipped: no active MCP session")
+        return
+
+    send_fn = getattr(session, "send_tool_list_changed", None)
+    if send_fn is None:
+        logger.warning("tools/list_changed skipped: session has no send_tool_list_changed()")
+        return
+
+    try:
+        maybe_awaitable = send_fn()
+        if asyncio.iscoroutine(maybe_awaitable):
+            await maybe_awaitable
+    except (RuntimeError, TypeError, AttributeError) as exc:
+        logger.warning("tools/list_changed notification failed: %s", exc, exc_info=True)
+
+
+def _get_mcp_session(mcp_server: Server | None = None) -> Any | None:
+    """Best-effort session lookup from an MCP server instance.
+
+    Returns None when no request context/session is available.
+    """
+    srv = mcp_server if mcp_server is not None else globals().get("server")
+    if srv is None:
+        return None
+    try:
+        request_context = srv.request_context
+    except (LookupError, AttributeError):
+        return None
+    if request_context is None:
+        return None
+    return getattr(request_context, "session", None)
+
+
+def _note_adaptive_tiering_transport(transport: str) -> None:
+    """Log an INFO line when adaptive_tiering is active under an HTTP transport.
+
+    As of v1.61, tier overrides are session-keyed, so HTTP transports handle
+    concurrent clients safely. The v1.60.1 refuse-to-start guard was removed.
+    This hook stays as an observability breadcrumb.
+    """
+    if not config_module.get("adaptive_tiering", False):
+        return
+    logger.info(
+        "adaptive_tiering active under transport=%s; tier overrides are session-keyed.",
+        transport,
+    )
+
+
+def _log_startup_validation_warnings() -> None:
+    """Emit WARNING logs for any bundle/disabled_tools overlap at startup."""
+    from .tier_resolver import validate_bundle_disabled_overlap
+    try:
+        cfg = {
+            "tool_tier_bundles": config_module.get("tool_tier_bundles") or {},
+            "disabled_tools": config_module.get("disabled_tools") or [],
+        }
+        for msg in validate_bundle_disabled_overlap(cfg):
+            logger.warning(msg)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("startup validation failed: %s", exc, exc_info=True)
+
+
+async def _apply_model_announcement(model: str) -> dict:
+    """Resolve model → tier, switch if changed, emit list_changed if changed.
+
+    Gated by the adaptive_tiering config flag. When the flag is false
+    (the default), this is a no-op: returns the current tier without
+    switching. set_tool_tier is not affected by this flag because it is
+    an explicit user invocation.
+    """
+    from .tier_resolver import resolve_model_to_tier
+    adaptive = bool(config_module.get("adaptive_tiering", False))
+    if not adaptive:
+        return {
+            "ok": True,
+            "tier": _effective_profile(),
+            "changed": False,
+            "adaptive_tiering": False,
+            "_meta": {
+                "hint": (
+                    "adaptive_tiering is disabled in config.jsonc — "
+                    "model self-report accepted but tier was not "
+                    "switched. Set adaptive_tiering: true to enable."
+                )
+            },
+        }
+
+    mp = config_module.get("model_tier_map") or {}
+    tier, match_reason = resolve_model_to_tier(model, mp)
+    prev = _effective_profile()
+    changed = tier != prev
+    res = {
+        "ok": True,
+        "tier": tier,
+        "changed": changed,
+        "match_reason": match_reason,
+        "adaptive_tiering": True,
+    }
+    if match_reason == "unmatched_fallback":
+        res.setdefault("_meta", {})["warning"] = (
+            f"model {model!r} did not match any entry in model_tier_map; "
+            f"falling back to 'full'. Add a pattern to model_tier_map to "
+            f"route this model explicitly."
+        )
+    if changed:
+        _set_session_tier(tier)
+        await _emit_tools_list_changed()
+    return res
+
+# Parameters stripped from tool schemas when compact_schemas is enabled.
+# These are advanced/rarely-used params that cost tokens every session but
+# are used <5% of the time.  The underlying handler still accepts them.
+_COMPACT_STRIP_PARAMS: dict[str, set[str]] = {
+    "search_symbols": {
+        "debug", "fusion", "semantic", "semantic_only", "semantic_weight",
+        "fuzzy", "fuzzy_threshold", "max_edit_distance", "sort_by", "fqn",
+        "decorator", "token_budget",
+    },
+    "get_context_bundle": {"budget_strategy"},
+    "get_ranked_context": {"detail_level"},
+    "get_blast_radius": {"cross_repo", "max_depth"},
+    "find_importers": {"cross_repo"},
+    "get_dependency_graph": {"cross_repo"},
+    "index_repo": {"extra_ignore_patterns", "incremental"},
+    "index_folder": {"extra_ignore_patterns", "incremental"},
+}
 
 # Tools eligible for Agent Selector complexity scoring
 _AGENT_SELECTOR_TOOLS = frozenset({
@@ -92,6 +433,9 @@ _EXCLUDED_FROM_STRICT = frozenset({
     "index_folder",
     "index_file",
     "invalidate_cache",
+    "analyze_perf",
+    "tune_weights",
+    "check_embedding_drift",
 })
 
 
@@ -110,6 +454,31 @@ def _default_use_ai_summaries() -> bool:
     if isinstance(raw, bool):
         return raw
     return str(raw).strip().lower() not in ("false", "0", "no", "off")
+
+
+def _load_index_paths_from_arg(paths_from: str) -> tuple[Optional[list], Optional[str]]:
+    """Read explicit paths from a file or stdin for `jcodemunch-mcp index --paths-from`.
+
+    Returns ``(paths, None)`` on success or ``(None, error_message)`` on failure.
+    Filters out empty lines and ``# …`` comments. An empty list is treated as
+    an error so the command doesn't silently fall through to a full-tree index.
+    """
+    from pathlib import Path as _Path
+    try:
+        if paths_from == "-":
+            raw = sys.stdin.read()
+        else:
+            raw = _Path(paths_from).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return None, f"Cannot read --paths-from {paths_from!r}: {e}"
+    out = [
+        ln.strip()
+        for ln in raw.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not out:
+        return None, f"--paths-from {paths_from!r} contained no usable paths"
+    return out, None
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +578,36 @@ def _save_session_state() -> None:
 atexit.register(_save_session_state)
 
 
+def _cleanup_mermaid_temp_startup() -> None:
+    """Clean stale mermaid viewer temp files from previous sessions."""
+    if not config_module.get("render_diagram_viewer_enabled", False):
+        return
+    try:
+        from .tools.mermaid_viewer import cleanup_temp_dir
+        cleanup_temp_dir()
+    except Exception as e:
+        logger.debug("Mermaid temp startup cleanup failed: %s", e, exc_info=True)
+
+
+def _cleanup_mermaid_temp_shutdown() -> None:
+    """Clean mermaid viewer temp files only if viewer was used this session."""
+    if not config_module.get("render_diagram_viewer_enabled", False):
+        return
+    try:
+        from .tools.mermaid_viewer import cleanup_temp_dir, was_viewer_used
+        if not was_viewer_used():
+            return
+        cleanup_temp_dir()
+    except Exception as e:
+        logger.debug("Mermaid temp shutdown cleanup failed: %s", e, exc_info=True)
+
+
+# Startup: clean stale files from previous sessions.
+_cleanup_mermaid_temp_startup()
+# Shutdown: clean only if viewer was actually used this session.
+atexit.register(_cleanup_mermaid_temp_shutdown)
+
+
 def _parse_watcher_flag(value: Optional[str]) -> bool:
     """Parse the --watcher flag value.
 
@@ -300,15 +699,34 @@ async def _ensure_tool_schemas() -> dict[str, dict]:
 server = Server("jcodemunch-mcp")
 
 
+# Handshake watchdog: a stderr diagnostic that fires when the client never
+# completes an MCP handshake / never calls a handler. Reproduces the
+# Codex-CLI hang described in the v1.81.3 client report — under that bug,
+# `uvx` chatter on stdout corrupted the first frame and the client sat
+# silent for 5h+. This event is set on the first call into any MCP
+# handler (list_tools / list_resources / list_prompts / get_prompt /
+# call_tool); the watchdog in run_stdio_server prints a one-line hint to
+# stderr if it stays unset past JCODEMUNCH_HANDSHAKE_TIMEOUT (default 5s).
+_handshake_event: Optional[asyncio.Event] = None
+
+
+def _signal_handshake() -> None:
+    """Mark the handshake watchdog as satisfied. Idempotent and cheap."""
+    ev = _handshake_event
+    if ev is not None and not ev.is_set():
+        ev.set()
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List all available tools."""
+    _signal_handshake()
     return _build_tools_list()
 
 
 def _build_tools_list() -> list[Tool]:
     """Build the full tool list, applying config-driven filtering and overrides."""
-    tools = [
+    all_tools = [
         Tool(
             name="index_repo",
             description="Index a GitHub repository's source code. Fetches files, parses ASTs, extracts symbols, and saves to local storage. Set JCODEMUNCH_USE_AI_SUMMARIES=false to disable AI summaries globally.",
@@ -340,33 +758,44 @@ def _build_tools_list() -> list[Tool]:
         ),
         Tool(
             name="index_folder",
-            description="Index a local folder containing source code. Response includes `discovery_skip_counts` (files filtered per reason), `no_symbols_count`/`no_symbols_files` (files with no extractable symbols) for diagnosing missing files. Set JCODEMUNCH_USE_AI_SUMMARIES=false to disable AI summaries globally.",
+            description="Index a local folder of source code. Response surfaces `discovery_skip_counts` and `no_symbols_files` for diagnosing missing files.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to local folder (absolute or relative, supports ~ for home directory)"
+                        "description": "Path to local folder (absolute or relative; ~ expands)."
                     },
                     "use_ai_summaries": {
                         "type": "boolean",
-                        "description": "Use AI to generate symbol summaries. Supports Anthropic, Gemini, OpenAI-compatible endpoints, MiniMax, and GLM-5 via env vars. When false, uses docstrings or signature fallback.",
+                        "description": "Generate symbol summaries via AI. When false, falls back to docstrings or signature.",
                         "default": True
                     },
                     "extra_ignore_patterns": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Additional gitignore-style patterns to exclude from indexing (merged with JCODEMUNCH_EXTRA_IGNORE_PATTERNS env var)"
+                        "description": "Additional gitignore-style exclude patterns."
                     },
                     "follow_symlinks": {
                         "type": "boolean",
-                        "description": "Whether to include symlinked files in indexing. Symlinked directories are never followed (prevents infinite loops from circular symlinks). Default false for security.",
+                        "description": "Include symlinked files. Symlinked directories are never followed.",
                         "default": False
                     },
                     "incremental": {
                         "type": "boolean",
-                        "description": "When true and an existing index exists, only re-index changed files.",
+                        "description": "When an existing index exists, only re-index changed files.",
                         "default": True
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional explicit paths (absolute or relative to `path`). When set, skips the directory walk; directories in the list are recursed. Walk-path validation applies."
+                    },
+                    "identity_mode": {
+                        "type": "string",
+                        "enum": ["config", "local", "git"],
+                        "description": "Repo-identity strategy. `config` (default): respect existing index. `local`: path-keyed. `git`: git-root-keyed (monorepo subdir merging).",
+                        "default": "config"
                     }
                 },
                 "required": ["path"]
@@ -404,17 +833,17 @@ def _build_tools_list() -> list[Tool]:
         ),
         Tool(
             name="index_file",
-            description="Index a single file within an existing index. Faster than index_folder for surgical updates after editing a file. The file must be within an already-indexed folder's source_root. Can also add new files not yet in the index.",
+            description="Index a single file within an existing index. Surgical update after edits. The file must be under an already-indexed folder's source_root. Can also add new files.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute path to the file to index"
+                        "description": "Absolute path to the file to index."
                     },
                     "use_ai_summaries": {
                         "type": "boolean",
-                        "description": "Use AI to generate symbol summaries. Supports Anthropic, Gemini, OpenAI-compatible endpoints, MiniMax, and GLM-5 via env vars. When false, uses docstrings or signature fallback.",
+                        "description": "Generate symbol summaries via AI. When false, falls back to docstrings or signature.",
                         "default": True
                     },
                     "context_providers": {
@@ -425,6 +854,167 @@ def _build_tools_list() -> list[Tool]:
                 },
                 "required": ["path"]
             }
+        ),
+        Tool(
+            name="import_runtime_signal",
+            description=(
+                "Ingest a runtime trace file into the runtime_* tables for the target "
+                "repo. source='otel' takes OTel JSON / JSON-Lines / .gz and maps spans "
+                "via (file_path, line_no, function_name); source='sql_log' takes "
+                "pg_stat_statements CSV or a generic SQL JSON-Lines log and maps queries "
+                "via referenced tables (file-stem match) and dbt/SQLMesh column metadata; "
+                "source='stack_log' takes a plain-text application log or JSON-Lines "
+                "record set with Python / JVM / Node.js tracebacks and writes to both "
+                "runtime_calls (severity-agnostic rollup) and runtime_stack_events "
+                "(per-severity counts: error/warn/info). Returns {records, mapped, "
+                "unmapped, redactions_fired, unmapped_reasons, evicted} plus source-"
+                "specific fields (columns_recorded for sql_log; severity_counts and "
+                "frames for stack_log). PII is redacted at the chokepoint by default. "
+                "apm is reserved."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "enum": ["otel", "sql_log", "stack_log", "apm"],
+                        "description": "Trace source format. Phases 1+4+5 accept 'otel', 'sql_log', and 'stack_log'.",
+                        "default": "otel",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute filesystem path to the trace file",
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/name) — defaults to the current directory's resolved repo",
+                    },
+                    "redact_enabled": {
+                        "type": "boolean",
+                        "description": "Override the runtime_redact_enabled config key. Disable ONLY for offline debugging on synthetic data.",
+                    },
+                },
+                "required": ["path"],
+            },
+        ),
+        Tool(
+            name="get_runtime_coverage",
+            description=(
+                "Runtime coverage histogram for a repo or a single file: count of "
+                "indexed symbols with vs without runtime evidence, plus the diagnostic "
+                "list of unmapped runtime spans (likely reflective dispatch the AST "
+                "missed). Pairs with Phase 2's per-result _runtime_confidence stamping. "
+                "Returns coverage_pct=0 with sources=[] when no traces have been ingested."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
+                    "file_path": {
+                        "type": "string",
+                        "description": "Optional repo-relative file path. When set, scopes the histogram to this file.",
+                    },
+                    "unmapped_limit": {
+                        "type": "integer",
+                        "description": "Cap on the unmapped_runtime list (default 50)",
+                        "default": 50,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="find_hot_paths",
+            description=(
+                "Top-N symbols ranked by total runtime hit count across ingested traces, "
+                "with per-symbol p50/p95 latency, sources contributing, and last_seen. "
+                "Optionally filtered by a name substring. Pairs with get_blast_radius to "
+                "answer 'is this PR touching code that runs 4M times/day?' Returns an "
+                "empty results list when no traces have been ingested."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter on symbol name",
+                    },
+                    "top_n": {
+                        "type": "integer",
+                        "description": "Cap on returned rows (default 20, max 200)",
+                        "default": 20,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="find_unused_paths",
+            description=(
+                "Symbols with zero (or stale) runtime hits over the look-back window. "
+                "Distinct from find_dead_code: this surfaces code that's reachable on "
+                "paper but never executed — only possible to detect with runtime data. "
+                "Excludes test files and entry-point filenames by default. Returns an "
+                "empty results list when no traces have been ingested (refuses to flag "
+                "every symbol as 'unused' against an empty runtime baseline)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
+                    "since_days": {
+                        "type": "integer",
+                        "description": "Look-back window in days (default 90)",
+                        "default": 90,
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "description": "Include symbols in test files",
+                        "default": False,
+                    },
+                    "include_entry_points": {
+                        "type": "boolean",
+                        "description": "Include symbols in entry-point filenames (main.py, wsgi.py, etc.)",
+                        "default": False,
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Cap on returned rows (default 200, max 1000)",
+                        "default": 200,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="get_redaction_log",
+            description=(
+                "Per-pattern PII redaction counts from runtime_redaction_log. "
+                "Operators run this to verify the redaction chokepoint is firing on "
+                "production traffic — covers the OTel / SQL / stack ingest paths "
+                "(file-based or HTTP live-ingest, Phase 6). Returns "
+                "{patterns: [{source, pattern, count, last_redacted}], "
+                "total_redactions, sources}. Empty patterns list = either no traffic "
+                "yet, or JCODEMUNCH_RUNTIME_REDACT was disabled."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
+                    "source": {
+                        "type": "string",
+                        "enum": ["otel", "sql_log", "stack_log", "apm"],
+                        "description": "Optional filter to a single source label",
+                    },
+                    "since_days": {
+                        "type": "integer",
+                        "description": "Lookback window for last_redacted filter (default 30)",
+                        "default": 30,
+                    },
+                },
+                "required": ["repo"],
+            },
         ),
         Tool(
             name="list_repos",
@@ -441,6 +1031,16 @@ def _build_tools_list() -> list[Tool]:
                 "type": "object",
                 "properties": {}
             }
+        ),
+        Tool(
+            name="get_watch_status",
+            description=(
+                "Report watch-all daemon coverage: every locally-indexed repo, "
+                "each repo's staleness / reindex-in-progress state, and the "
+                "OS-level service status. Call before relying on index freshness "
+                "when you suspect files may have changed since the last index."
+            ),
+            inputSchema={"type": "object", "properties": {}},
         ),
         Tool(
             name="resolve_repo",
@@ -531,6 +1131,12 @@ def _build_tools_list() -> list[Tool]:
                         "type": "boolean",
                         "description": "Verify content hash matches stored hash (detects source drift)",
                         "default": False
+                    },
+                    "verify_against": {
+                        "type": "string",
+                        "enum": ["cache", "git_sha"],
+                        "description": "Where to source the comparison target when verify=True. 'cache' (default) compares against the content_hash stored in the index — self-referential, only catches incoherent tamper of ~/.code-index/. 'git_sha' additionally compares the cached source against the file slice at the working-tree git HEAD — externally attested, catches divergence between the cache and the upstream source. Adds a git_sha_verification field to the response.",
+                        "default": "cache"
                     },
                     "context_lines": {
                         "type": "integer",
@@ -754,7 +1360,7 @@ def _build_tools_list() -> list[Tool]:
         ),
         Tool(
             name="find_references",
-            description="Find all files that import or reference an identifier. Answers 'where is this used?'. Supports dbt {{ ref() }} edges. Use identifiers for batch queries. Set include_call_chain=true to also see which symbols in each file call the identifier.",
+            description="Find all files that import or reference an identifier via the import graph. Answers 'where is this imported / re-exported?'. SCOPE: import sites + dbt `{{ ref() }}` edges + (when `include_call_chain=true`) symbols whose bodies textually mention the identifier. Does NOT exhaustively enumerate every call site across the codebase — for that, combine with search_text or use get_call_hierarchy on the resolved symbol_id. Use `identifiers` for batch queries.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -893,6 +1499,91 @@ def _build_tools_list() -> list[Tool]:
             }
         ),
         Tool(
+            name="analyze_perf",
+            description="Per-tool latency telemetry: p50/p95/max in ms, error rate, plus cache hit-rate by tool. Defaults to the in-memory session ring; pass window=1h|24h|7d|all to query persisted telemetry.db (requires perf_telemetry_enabled). Useful for finding slow tools, cold caches, and regressions.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "window": {
+                        "type": "string",
+                        "enum": ["session", "1h", "24h", "7d", "all"],
+                        "default": "session",
+                        "description": "session = in-memory ring; others read telemetry.db.",
+                    },
+                    "top": {
+                        "type": "integer",
+                        "default": 20,
+                        "description": "Cap on slowest tools to return.",
+                    },
+                    "tool": {
+                        "type": "string",
+                        "description": "Restrict the analysis to a single tool name.",
+                    },
+                    "compare_release": {
+                        "type": "string",
+                        "description": "Compare current session against a saved baseline at benchmarks/token_baselines/v{version}.json (e.g. \"1.74.0\"). Adds baseline_diff to the response with per-tool deltas in tokens_saved and latency.",
+                    },
+                    "ledger": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include ranking_ledger summary (per-repo and per-tool event counts, average confidence, identity hits, semantic usage). Reads telemetry.db ranking_events table populated since v1.78.0; requires perf_telemetry_enabled.",
+                    },
+                },
+            }
+        ),
+        Tool(
+            name="check_embedding_drift",
+            description="Pin (or re-check) a 16-string canary against the active embedding provider. On first run with capture=True (or force=True), embeds CANARY_STRINGS and persists the vectors to ~/.code-index/embed_canary.json. Subsequent calls re-embed those strings and report cosine drift; alarm fires when max drift exceeds threshold (default 0.05 = cos sim < 0.95). Use after upgrading providers, when retrieval quality drops unexpectedly, or as a periodic background check.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "capture": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Pin a fresh canary instead of running the drift check. No-ops when a canary already exists unless force=True.",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Re-pin the canary before checking. Use after intentional provider/model upgrades.",
+                    },
+                    "threshold": {
+                        "type": "number",
+                        "default": 0.05,
+                        "description": "Cosine-distance threshold above which the alarm fires (per-canary maximum, not mean).",
+                    },
+                },
+            }
+        ),
+        Tool(
+            name="tune_weights",
+            description="Learn per-repo retrieval weights from the v1.78.0 ranking ledger. Computes confidence correlations for the semantic and identity-match channels and writes overrides to ~/.code-index/tuning.jsonc. search_symbols reads those overrides at query time when the caller doesn't pass an explicit semantic_weight. Safe to re-run; idempotent for stable signal.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Limit tuning to a single repo. Default: every repo present in the ledger.",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Compute proposed deltas without writing tuning.jsonc.",
+                    },
+                    "min_events": {
+                        "type": "integer",
+                        "default": 50,
+                        "description": "Skip repos with fewer ledger events than this (defends against overfitting on small samples).",
+                    },
+                    "explain": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include per-signal correlations (mean confidence with/without semantic and identity channels) in the response.",
+                    },
+                },
+            }
+        ),
+        Tool(
             name="get_session_context",
             description="Get the current session context — files accessed, searches performed, and edits registered during this MCP session. Use to avoid re-reading the same files.",
             inputSchema={
@@ -941,6 +1632,102 @@ def _build_tools_list() -> list[Tool]:
             },
         ),
         Tool(
+            name="get_file_risk",
+            description=(
+                "Per-symbol composite risk for one file. For each function or "
+                "method, returns a 0-100 composite score (higher = healthier; "
+                "lower = riskier) plus per-axis sub-scores (complexity, exposure, "
+                "churn, test_gap). Powers the VS Code risk-density gutter. "
+                "complexity is per-symbol (cyclomatic from the index); the other "
+                "three axes are file-level (shared across all symbols in the file) "
+                "because per-symbol caller-count needs find_references per symbol "
+                "and would be too slow for save-time refresh."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repo identifier (owner/name, full id, or bare display name).",
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": "Path to the file within the indexed repo.",
+                    },
+                },
+                "required": ["repo", "file_path"],
+            },
+        ),
+        Tool(
+            name="diff_health_radar",
+            description=(
+                "Compare two health-radar payloads (from get_repo_health.radar) "
+                "and return axis-by-axis deltas, composite delta, grade movement, "
+                "and a one-line verdict. Pure data transform — no index access, "
+                "no I/O. Designed for PR-time diff-grade reports: run "
+                "get_repo_health on the base branch, run it on the PR branch, "
+                "pass both radar payloads here. Returns regressions/improvements "
+                "lists for axes that moved more than 3 points."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "baseline": {
+                        "type": "object",
+                        "description": "Radar payload from baseline (e.g. base branch). The `radar` field of a get_repo_health response.",
+                    },
+                    "current": {
+                        "type": "object",
+                        "description": "Radar payload from current (e.g. PR branch). The `radar` field of a get_repo_health response.",
+                    },
+                },
+                "required": ["baseline", "current"],
+            },
+        ),
+        Tool(
+            name="digest",
+            description=(
+                "Agent stand-up briefing for a repo. Returns a tight (~200 token) "
+                "markdown digest of (a) what changed since the agent's last session "
+                "(by tracking git HEAD between calls), (b) the current risk surface "
+                "(top hotspots by complexity × churn), and (c) dead-code candidates. "
+                "Each item references symbol_ids the agent can immediately query "
+                "with get_symbol_source / get_call_hierarchy / check_references. "
+                "Designed for session-start context injection: call once when you "
+                "open a repo, get oriented to the load-bearing changes without cold "
+                "exploration."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repo identifier (owner/name, full id, or bare display name).",
+                    },
+                    "since_sha": {
+                        "type": "string",
+                        "description": "Override the last-seen SHA (for re-running a delta).",
+                    },
+                    "max_changed_files": {
+                        "type": "integer",
+                        "default": 5,
+                        "description": "Cap on changed-files list (default 5).",
+                    },
+                    "max_hotspots": {
+                        "type": "integer",
+                        "default": 3,
+                        "description": "Cap on hotspot list (default 3).",
+                    },
+                    "max_dead_code": {
+                        "type": "integer",
+                        "default": 3,
+                        "description": "Cap on dead-code candidates (default 3).",
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
             name="plan_turn",
             description="Plan the next turn by analyzing query against the codebase. Returns confidence level (high/medium/low), recommended symbols/files, and guidance. Use as opening move for any task.",
             inputSchema={
@@ -958,6 +1745,17 @@ def _build_tools_list() -> list[Tool]:
                         "type": "integer",
                         "description": "Maximum number of symbols to recommend.",
                         "default": 5,
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": (
+                            "Optional. Your active model identifier (e.g. 'claude-haiku-4-5'). "
+                            "When supplied and adaptive_tiering is enabled, plan_turn invokes "
+                            "the tier-switch logic as a side effect — the exposed tool list is "
+                            "narrowed to the tier mapped to this model via config.jsonc:"
+                            "model_tier_map. Prefer this form over calling announce_model "
+                            "separately — it adds zero extra requests."
+                        ),
                     },
                 },
                 "required": ["repo", "query"],
@@ -1111,7 +1909,7 @@ def _build_tools_list() -> list[Tool]:
         ),
         Tool(
             name="get_blast_radius",
-            description="Find all files affected by changing a symbol. Returns confirmed files (import + name match) and potential files (import only, e.g. wildcard). Use before renaming or deleting a symbol. Set cross_repo=true to also find consumers in other indexed repos. Set include_source=true to get source snippets at each reference site (fix-ready context in one call).",
+            description="Find all files affected by changing a symbol. Returns confirmed files (import + name match) and potential files (import only, e.g. wildcard). Use before renaming or deleting a symbol. Set cross_repo=true to also find consumers in other indexed repos. Set include_source=true to get source snippets at each reference site (fix-ready context in one call). For automated edit plans, use plan_refactoring instead.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1225,6 +2023,72 @@ def _build_tools_list() -> list[Tool]:
             },
         ),
         Tool(
+            name="get_symbol_provenance",
+            description=(
+                "Trace the complete authorship lineage and evolution narrative of a symbol "
+                "through git history. Returns every commit that touched the symbol (or its file), "
+                "classified into semantic categories (creation, bugfix, refactor, feature, perf, "
+                "rename, revert, etc.) with extracted commit intent. Includes a human-readable "
+                "narrative summarising who created it, why, how it evolved, and how volatile it is. "
+                "Use before refactoring unfamiliar code to understand the 'why' behind it. "
+                "Requires a locally indexed repo (index_folder)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": "Symbol name or full ID as returned by search_symbols.",
+                    },
+                    "max_commits": {
+                        "type": "integer",
+                        "description": "Maximum commits to analyse (default 25, max 100).",
+                        "default": 25,
+                    },
+                },
+                "required": ["repo", "symbol"],
+            },
+        ),
+        Tool(
+            name="get_pr_risk_profile",
+            description=(
+                "Produce a unified risk assessment for all changes between two git refs (branch, PR, "
+                "or SHA range). Fuses five signals — blast radius, complexity, churn, test gaps, "
+                "and change volume — into a single composite risk_score (0.0–1.0) with actionable "
+                "recommendations. Returns the top-5 riskiest changed symbols, untested symbols, "
+                "and per-signal breakdowns. Designed for CI gating and code review workflows. "
+                "Requires a locally indexed repo (index_folder)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "base_ref": {
+                        "type": "string",
+                        "description": "Base SHA/ref to compare from. Defaults to the SHA stored at index time.",
+                    },
+                    "head_ref": {
+                        "type": "string",
+                        "description": "Head SHA/ref to compare to (default 'HEAD').",
+                        "default": "HEAD",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Churn look-back window in days (default 90).",
+                        "default": 90,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
             name="get_dependency_cycles",
             description=(
                 "Detect circular import chains in a repository. "
@@ -1302,7 +2166,8 @@ def _build_tools_list() -> list[Tool]:
                 "Scans the symbol's own file and every file that imports it, "
                 "looking for an existing symbol with the proposed new name. "
                 "Returns safe=true when no collisions are found. "
-                "Run this before any rename/refactor to avoid silent breakage."
+                "Run this before any rename/refactor to avoid silent breakage. "
+                "For a full rename plan with edits, use plan_refactoring."
             ),
             inputSchema={
                 "type": "object",
@@ -1327,15 +2192,190 @@ def _build_tools_list() -> list[Tool]:
             },
         ),
         Tool(
+            name="check_delete_safe",
+            description=(
+                "Composite preflight: can this symbol be deleted safely? Combines find_importers "
+                "(cross-repo), check_references, find_dead_code confidence, runtime evidence "
+                "(Phase 7 traces when available), and entry-point heuristics into a single verdict + "
+                "one-line recommended_action. Verdict tiers: safe_to_delete / test_coverage_only / "
+                "internal_only / internal_uses_blocking / external_uses_blocking / cross_repo_blocking "
+                "/ runtime_observed / entry_point. Top-5 blockers ranked by severity. Read-only — "
+                "never mutates the codebase."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier"},
+                    "symbol": {
+                        "type": "string",
+                        "description": "Symbol ID or name to evaluate for deletion safety.",
+                    },
+                    "cross_repo": {
+                        "type": "boolean",
+                        "description": "Include other indexed repos in the analysis (default true).",
+                        "default": True,
+                    },
+                    "include_runtime": {
+                        "type": "boolean",
+                        "description": "Consult runtime_calls for production evidence (default true).",
+                        "default": True,
+                    },
+                },
+                "required": ["repo", "symbol"],
+            },
+        ),
+        Tool(
+            name="check_edit_safe",
+            description=(
+                "Composite preflight: can this symbol be edited safely? Where check_delete_safe asks "
+                "who breaks if it disappears, this asks what your regression risk is if you modify it "
+                "and what you must preserve. Fuses signature impact (external/cross-repo importers), "
+                "cyclomatic complexity, test-coverage presence, and runtime traffic into a single "
+                "verdict + one-line recommended_action. Verdict tiers: safe_to_edit / untested / "
+                "complexity_risk / signature_impact / runtime_critical. Top-5 blockers ranked by "
+                "severity. Read-only — never mutates the codebase."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier"},
+                    "symbol": {
+                        "type": "string",
+                        "description": "Symbol ID or name to evaluate for edit safety.",
+                    },
+                    "cross_repo": {
+                        "type": "boolean",
+                        "description": "Include other indexed repos in the analysis (default true).",
+                        "default": True,
+                    },
+                    "include_runtime": {
+                        "type": "boolean",
+                        "description": "Consult runtime_calls for production evidence (default true).",
+                        "default": True,
+                    },
+                },
+                "required": ["repo", "symbol"],
+            },
+        ),
+        Tool(
+            name="find_implementations",
+            description=(
+                "Find concrete implementations of an interface, abstract class, or method. "
+                "Multi-source resolution with confidence scoring: LSP dispatch (1.0), AST class "
+                "hierarchy (0.85), duck-typed name match (0.65), decorator handler (0.45). "
+                "Classifies each impl (subclass_override / interface_impl / duck_typed / "
+                "decorator_handler / subclass), ranks by PageRank × byte_length, attaches "
+                "differs_by breakdown. Optional cross_repo=true surfaces impls in other indexed "
+                "repos via the package registry."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier"},
+                    "symbol": {
+                        "type": "string",
+                        "description": "Symbol ID or name of the interface/abstract/method to analyse.",
+                    },
+                    "relationship_kinds": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional whitelist: subclass_override, interface_impl, duck_typed, "
+                            "decorator_handler, subclass. Defaults to all."
+                        ),
+                    },
+                    "include_subclasses": {
+                        "type": "boolean",
+                        "description": "Walk class hierarchy for class-kind targets (default true).",
+                        "default": True,
+                    },
+                    "cross_repo": {
+                        "type": "boolean",
+                        "description": "Also search other indexed repos via the package registry (default false).",
+                        "default": False,
+                    },
+                    "rank_by_importance": {
+                        "type": "boolean",
+                        "description": "Sort by confidence then PageRank × byte_length (default true).",
+                        "default": True,
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Cap on returned implementations (default 50).",
+                        "default": 50,
+                    },
+                    "token_budget": {
+                        "type": "integer",
+                        "description": "Hard cap on response payload (default 4000).",
+                        "default": 4000,
+                    },
+                },
+                "required": ["repo", "symbol"],
+            },
+        ),
+        Tool(
+            name="plan_refactoring",
+            description=(
+                "Generate edit-ready refactoring instructions for renaming, moving, extracting, or "
+                "changing the signature of a symbol. Returns {old_text, new_text} blocks for every "
+                "affected file — directly compatible with Edit tool. Handles import rewrites, "
+                "collision detection, new file generation, and multi-file coordination. "
+                "Use BEFORE executing any multi-file refactoring to get a complete edit plan in one call."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": (
+                            "Symbol name or ID to refactor. For extract, comma-separated list "
+                            "(e.g. 'helper,process_data')."
+                        ),
+                    },
+                    "refactor_type": {
+                        "type": "string",
+                        "enum": ["rename", "move", "extract", "signature"],
+                        "description": "Type of refactoring to plan.",
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "New name for rename operations.",
+                    },
+                    "new_file": {
+                        "type": "string",
+                        "description": "Destination file path for move/extract operations.",
+                    },
+                    "new_signature": {
+                        "type": "string",
+                        "description": "New function signature (e.g. 'foo(x, y, z=0)').",
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "description": "Import hops to traverse (1-3, default 2).",
+                        "default": 2,
+                    },
+                },
+                "required": ["repo", "symbol", "refactor_type"],
+            },
+        ),
+        Tool(
             name="get_dead_code_v2",
             description=(
                 "Find likely-dead functions and methods using three independent evidence signals: "
-                "(1) the symbol's file is not reachable from any entry point via the import graph, "
+                "(1) the symbol's file is not reachable from any entry point via the import graph "
+                "(filename heuristic + package.json main/module/exports/bin), "
                 "(2) no indexed symbol calls this symbol in the call graph, "
-                "(3) the symbol name is not re-exported from any __init__ or barrel file. "
+                "(3) the symbol name is not re-exported from any __init__ or barrel file "
+                "(recursively follows CJS `module.exports = require(...)` and ES `export * from`). "
                 "Each result includes a confidence score (0.33 = 1 signal, 0.67 = 2 signals, 1.0 = all 3). "
                 "More reliable than single-signal dead-code detection. "
-                "Use min_confidence=0.67 for high-confidence results only."
+                "Use min_confidence=0.67 for high-confidence results only. "
+                "v1.80.7+ — `max_results` (default 100) caps response size; "
+                "`file_pattern` scopes analysis to a glob like `src/**`."
             ),
             inputSchema={
                 "type": "object",
@@ -1353,6 +2393,16 @@ def _build_tools_list() -> list[Tool]:
                         "type": "boolean",
                         "description": "Include test files in analysis (default false).",
                         "default": False,
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Cap on returned dead symbols (default 100, 0 = unlimited). _meta.truncated + _meta.total_matches flag when capped.",
+                        "default": 100,
+                        "minimum": 0,
+                    },
+                    "file_pattern": {
+                        "type": "string",
+                        "description": "Optional glob (e.g. `src/**`, `*.py`) — only analyse symbols whose file matches.",
                     },
                 },
                 "required": ["repo"],
@@ -1541,6 +2591,61 @@ def _build_tools_list() -> list[Tool]:
             },
         ),
         Tool(
+            name="search_ast",
+            description=(
+                "Cross-language AST pattern matching. Finds structural code patterns "
+                "across all 70+ indexed languages using a single query — no need to know "
+                "language-specific AST node types. Two modes: (1) preset anti-patterns "
+                "(empty_catch, bare_except, deeply_nested, nested_loops, god_function, "
+                "eval_exec, hardcoded_secret, todo_fixme, magic_number, reassigned_param), "
+                "or (2) custom mini-DSL (call:*.unwrap, string:/password/i, comment:/TODO/i, "
+                "nesting:5+, loops:3+, lines:80+). Use category='all' to run every preset "
+                "at once, or category='security'/'error_handling'/'complexity'/'performance'/"
+                "'maintenance' for a focused scan. Every match is attributed to its enclosing "
+                "indexed symbol with complexity metadata. Requires a locally indexed repo."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "pattern": {
+                        "type": "string",
+                        "description": (
+                            "Preset name (empty_catch, bare_except, deeply_nested, nested_loops, "
+                            "god_function, eval_exec, hardcoded_secret, todo_fixme, magic_number, "
+                            "reassigned_param) or custom query (call:NAME, string:/REGEX/i, "
+                            "comment:/REGEX/i, nesting:N+, loops:N+, lines:N+). "
+                            "Mutually exclusive with category."
+                        ),
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": (
+                            "Run all presets in a category: security, error_handling, "
+                            "complexity, performance, maintenance, or all."
+                        ),
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Restrict scan to one language (e.g. 'python', 'typescript').",
+                    },
+                    "file_pattern": {
+                        "type": "string",
+                        "description": "Glob filter on file paths (e.g. 'src/**/*.py').",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Cap on total matches returned (default 50).",
+                        "default": 50,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
             name="get_symbol_importance",
             description=(
                 "Return the most architecturally important symbols in a repo, ranked by "
@@ -1560,6 +2665,102 @@ def _build_tools_list() -> list[Tool]:
                         "default": "pagerank",
                     },
                     "scope": {"type": "string", "description": "Limit to a subdirectory prefix (e.g. 'src/core')"},
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="find_similar_symbols",
+            description=(
+                "Find clusters of similar functions/methods/classes — consolidation candidates. "
+                "Blends three signals: semantic (embedding cosine when embed_repo has run), "
+                "structural (signature-token Jaccard + size ratio), and behavioral (callee-set Jaccard). "
+                "Runs union-find clustering, classifies each cluster (near_duplicate / similar_logic / "
+                "parallel_implementation), picks a canonical symbol per cluster (highest PageRank), "
+                "and surfaces 'differs_by' breakdowns so an agent can recommend keep-this/replace-those. "
+                "Pre-filters via BM25 inverted index — sub-N^2 on large repos. Degrades gracefully "
+                "without embeddings (mode='structural'). Skip tests/dunders/generated files by default."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier (owner/repo or just repo name)"},
+                    "threshold": {
+                        "type": "number",
+                        "description": "Minimum combined similarity to form a cluster edge (0.0–1.0). Default 0.80.",
+                        "default": 0.80,
+                    },
+                    "min_size": {
+                        "type": "integer",
+                        "description": "Minimum byte_length per symbol (default 30; filters out getters/wrappers).",
+                        "default": 30,
+                    },
+                    "max_clusters": {
+                        "type": "integer",
+                        "description": "Cap on clusters returned (default 25).",
+                        "default": 25,
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "description": "When False (default), test files are skipped — tests intentionally share shapes.",
+                        "default": False,
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "Optional glob to limit to a subdirectory (e.g. 'src/core/*').",
+                    },
+                    "include_kinds": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Symbol kind whitelist. Defaults to ['function', 'method', 'class'].",
+                    },
+                    "semantic_weight": {
+                        "type": "number",
+                        "description": "Embedding weight when embeddings are present (0.0–1.0). Default 0.6.",
+                        "default": 0.6,
+                    },
+                    "token_budget": {
+                        "type": "integer",
+                        "description": "Hard cap on the response's payload (default 4000).",
+                        "default": 4000,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="get_repo_map",
+            description=(
+                "Query-less, token-budgeted, signature-level overview of a repository. "
+                "Groups symbols by file, ranks files by PageRank on the import graph, and "
+                "greedy-packs signatures (not bodies) under token_budget. Designed for "
+                "cold-start orientation — 'I just cloned this repo, what matters here?'. "
+                "Pair with get_tectonic_map (module topology) "
+                "and get_ranked_context (query-driven) once you know what to ask for."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier (owner/repo or just repo name)"},
+                    "token_budget": {
+                        "type": "integer",
+                        "description": "Hard cap on returned tokens (default 2048).",
+                        "default": 2048,
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "Optional glob to limit to a subdirectory (e.g. 'src/core/*').",
+                    },
+                    "max_per_file": {
+                        "type": "integer",
+                        "description": "Max signatures emitted per file (default 5, capped at 50).",
+                        "default": 5,
+                    },
+                    "include_kinds": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of symbol kinds to restrict results (e.g. ['class', 'function']).",
+                    },
                 },
                 "required": ["repo"],
             },
@@ -1648,6 +2849,50 @@ def _build_tools_list() -> list[Tool]:
             },
         ),
         Tool(
+            name="assemble_task_context",
+            description=(
+                "Task-aware single-call orchestrator. Auto-classifies task into "
+                "explore/debug/refactor/extend/audit/review intent, runs the right sub-tools, "
+                "returns one source-attributed capsule under token_budget."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository identifier"},
+                    "task": {
+                        "type": "string",
+                        "description": "Natural-language task description. Anchors auto-extracted from task text.",
+                    },
+                    "symbols": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional anchor symbol IDs or names; auto-extracted from task when omitted.",
+                    },
+                    "intent": {
+                        "type": "string",
+                        "enum": ["explore", "debug", "refactor", "extend", "audit", "review"],
+                        "description": "Optional override; auto-detected from task when omitted.",
+                    },
+                    "token_budget": {
+                        "type": "integer",
+                        "description": "End-to-end hard cap on returned tokens (default 8000).",
+                        "default": 8000,
+                    },
+                    "include": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional whitelist of stages to run (e.g. ['anchor', 'blast', 'runtime']).",
+                    },
+                    "cross_repo": {
+                        "type": "boolean",
+                        "description": "When True, layer cross-repo signals (default false).",
+                        "default": False,
+                    },
+                },
+                "required": ["repo", "task"],
+            },
+        ),
+        Tool(
             name="get_changed_symbols",
             description=(
                 "Map a git diff to affected symbols: given two commits, returns which symbols "
@@ -1733,16 +2978,409 @@ def _build_tools_list() -> list[Tool]:
                 },
             },
         ),
+        Tool(
+            name="get_group_contracts",
+            description=(
+                "Surface the de-facto API contracts across a group of indexed repos. Walks each "
+                "member's named imports, resolves them to symbols in other members via the package "
+                "registry, and classifies each shared symbol into one of four verdict tiers: "
+                "'de_facto_api' (used by ≥min_importers external repos), 'leaky_internal' (underscore-"
+                "prefixed or in _internal/ but imported externally — architecture violation), "
+                "'dead_contract' (declared public but unused externally; opt-in), 'version_skew' "
+                "(same name imported via multiple specifier roots — coordination risk). Attaches "
+                "stability score (churn-weighted), last breaking change (from get_symbol_provenance), "
+                "and runtime hits (when traces have been ingested). Pairs with get_cross_repo_map: "
+                "that gives the repo-level edge graph; this zooms in to the symbol-level surface."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repos": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of indexed repo IDs (owner/name or bare names). Must be ≥2.",
+                    },
+                    "min_importers": {
+                        "type": "integer",
+                        "description": "Minimum distinct external repo importers to surface a contract (default 2).",
+                        "default": 2,
+                    },
+                    "include_internal": {
+                        "type": "boolean",
+                        "description": "Surface leaky_internal contracts (architecture violations). Default true.",
+                        "default": True,
+                    },
+                    "include_dead_contracts": {
+                        "type": "boolean",
+                        "description": "Surface public symbols with zero external importers. Default false.",
+                        "default": False,
+                    },
+                    "classify": {
+                        "type": "boolean",
+                        "description": "Attach verdict tier per contract. Default true.",
+                        "default": True,
+                    },
+                    "churn_days": {
+                        "type": "integer",
+                        "description": "Window for stability scoring (default 90).",
+                        "default": 90,
+                    },
+                    "max_contracts": {
+                        "type": "integer",
+                        "description": "Cap on returned contracts (default 50).",
+                        "default": 50,
+                    },
+                    "token_budget": {
+                        "type": "integer",
+                        "description": "Hard cap on response payload (default 4000).",
+                        "default": 4000,
+                    },
+                },
+                "required": ["repos"],
+            },
+        ),
+        Tool(
+            name="get_tectonic_map",
+            description=(
+                "Discover the logical module topology of a codebase by fusing three coupling signals: "
+                "structural (import edges), behavioral (shared symbol references), and temporal "
+                "(git co-churn). Returns tectonic plates (auto-detected file clusters), each with "
+                "an anchor file, cohesion score, inter-plate coupling, and drifters (files whose "
+                "directory doesn't match their logical module). Detects nexus plates (god-module risk: "
+                "coupled to ≥4 other plates). No k parameter — plate count emerges from the topology. "
+                "Use to find hidden module boundaries, misplaced files, and architectural drift."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Git co-churn look-back window in days (default 90)",
+                        "default": 90,
+                    },
+                    "min_plate_size": {
+                        "type": "integer",
+                        "description": "Minimum files per plate to include; smaller groups go to isolated_files (default 2)",
+                        "default": 2,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="get_signal_chains",
+            description=(
+                "Discover how external signals (HTTP requests, CLI commands, scheduled tasks, events) "
+                "propagate through the codebase via the call graph. Each signal chain traces a path "
+                "from a gateway (entry point) through its callees to leaf symbols. "
+                "Two modes: (1) Discovery — omit symbol to map all chains with orphan detection; "
+                "(2) Lookup — pass a symbol name/ID to find which user-facing chains it participates in "
+                "(e.g. 'validate_email sits on POST /api/users and cli:import-users'). "
+                "Detects gateways from route decorators (Flask/FastAPI/Spring/NestJS/ASP.NET), "
+                "CLI commands (@click, @app.command), task queues (@celery, @dramatiq), event handlers, "
+                "and standard entry points (main.py, __main__.py). "
+                "Use before refactoring to understand which user-facing behaviors depend on a symbol."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": "Symbol name or ID for lookup mode. When provided, returns only chains containing that symbol. Omit for discovery mode (all chains).",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "Filter gateways by kind: http, cli, event, task, main, test.",
+                        "enum": ["http", "cli", "event", "task", "main", "test"],
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "description": "BFS depth limit per chain (1–8, default 5).",
+                        "default": 5,
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "description": "Include test_* functions as gateways (default false).",
+                        "default": False,
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="render_diagram",
+            description=(
+                "Render any graph-producing tool's output as rich, annotated Mermaid markup. "
+                "Pass the raw output dict from get_call_hierarchy, get_signal_chains, "
+                "get_tectonic_map, get_dependency_cycles, get_impact_preview, "
+                "get_blast_radius, or get_dependency_graph. Auto-detects the source tool "
+                "and picks the optimal diagram type: flowchart TD (call hierarchy, blast radius), "
+                "flowchart BT (impact preview), flowchart LR (tectonic plates, dependency graph, "
+                "cycles), or sequenceDiagram (signal chains). Encodes metadata as visual signals: "
+                "edge colors for resolution confidence, node shapes for symbol kind, subgraph "
+                "grouping by file/plate/depth, risk heat coloring. Themes: 'flow' (blue/purple "
+                "depth gradient), 'risk' (red/yellow/green heat), 'minimal' (monochrome). "
+                "Smart pruning keeps output under max_nodes."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "object",
+                        "description": "Raw output dict from any supported graph-producing tool.",
+                    },
+                    "theme": {
+                        "type": "string",
+                        "enum": ["flow", "risk", "minimal"],
+                        "description": "Visual theme: 'flow' (architecture), 'risk' (impact), 'minimal' (docs). Default: flow.",
+                        "default": "flow",
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "description": "Maximum nodes before smart pruning (default 80, range 10–200).",
+                        "default": 80,
+                    },
+                    **({
+                        "open_in_viewer": {
+                            "type": "boolean",
+                            "description": (
+                                "When true, also open the rendered mermaid in the local mmd-viewer. "
+                                "The HTML file is written under <index_storage>/temp/mermaid/. "
+                                "Non-fatal: if the viewer is missing, mermaid is returned anyway."
+                            ),
+                            "default": False,
+                        },
+                    } if config_module.get("render_diagram_viewer_enabled", False) else {}),
+                },
+                "required": ["source"],
+            },
+        ),
+        Tool(
+            name="get_project_intel",
+            description=(
+                "Auto-discover and parse non-code knowledge files (Dockerfiles, CI configs, "
+                "docker-compose, K8s manifests, .env templates, Makefiles, package.json scripts) "
+                "and cross-reference them to indexed code symbols. Returns structured intelligence "
+                "grouped by category: infra, ci, config, deps, api, data. "
+                "For categories already in the index (OpenAPI, Terraform, GraphQL, Protobuf, dbt), "
+                "pulls from the index directly. Requires a local index (index_folder)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or display name).",
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Category to return: all, infra, ci, config, deps, api, data.",
+                        "default": "all",
+                        "enum": ["all", "infra", "ci", "config", "deps", "api", "data"],
+                    },
+                    "scope_path": {
+                        "type": "string",
+                        "description": "Optional subpath (relative to source_root) to restrict intel discovery to a single workspace member — e.g. 'packages/api'. When omitted, the whole repo is scanned. Use `list_workspaces` to enumerate the available members. Cross-references still consult the global index so a package's container still resolves against repo-level code.",
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="list_workspaces",
+            description=(
+                "Enumerate monorepo workspace members for an indexed repo. Detects "
+                "pnpm (pnpm-workspace.yaml), yarn/npm (package.json workspaces), "
+                "turborepo (turbo.json), lerna (lerna.json), rush (rush.json), "
+                "Go (go.work), and Cargo ([workspace] members). Returns "
+                "[{path, package_name, manager}, ...] plus an `is_monorepo` flag "
+                "and the list of managers that contributed. Use the returned "
+                "`path` values as the `scope_path` argument on get_project_intel "
+                "to retrieve per-package intel (Dockerfile / CI / deps) instead of "
+                "the repo-wide aggregate."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or display name).",
+                    },
+                },
+                "required": ["repo"],
+            },
+        ),
+        Tool(
+            name="winnow_symbols",
+            description=(
+                "Run a multi-axis constraint query against the index in a single round trip. "
+                "Accepts an ordered list of criteria (AND) intersecting signals no other tool "
+                "composes: kind, language, name (regex), file glob, cyclomatic complexity, "
+                "decorator, direct call references, summary/docstring text, and git churn. "
+                "Survivors are ranked by importance (PageRank, default), complexity, churn, "
+                "or name. Use for questions like 'complex untested functions that call db.Exec' "
+                "or 'deprecated methods still churning in the last 30 days' — cases that would "
+                "otherwise require 4-5 separate calls and client-side merging."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository identifier (owner/repo or just repo name)",
+                    },
+                    "criteria": {
+                        "type": "array",
+                        "description": (
+                            "Ordered list of filters. Each item is {axis, op, value}. "
+                            "Supported axes: kind (in/eq), language (in/eq), name (eq/matches), "
+                            "file (matches - glob), complexity (>,<,>=,<=,==), decorator (contains), "
+                            "calls (contains - matches call_references), summary (contains), "
+                            "churn (>,<,>=,<=,== with optional window_days, default 90). "
+                            "All criteria must match (AND)."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "axis": {"type": "string"},
+                                "op": {"type": "string"},
+                                "value": {},
+                                "window_days": {
+                                    "type": "integer",
+                                    "description": "Only used when axis='churn'. Days of git history to scan (default 90).",
+                                },
+                            },
+                            "required": ["axis", "op", "value"],
+                        },
+                    },
+                    "rank_by": {
+                        "type": "string",
+                        "enum": ["importance", "complexity", "churn", "name"],
+                        "default": "importance",
+                        "description": "Ranking axis for survivors.",
+                    },
+                    "order": {
+                        "type": "string",
+                        "enum": ["asc", "desc"],
+                        "default": "desc",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "default": 20,
+                        "description": "Hard cap on returned results.",
+                    },
+                },
+                "required": ["repo", "criteria"],
+            },
+        ),
+        # --- Runtime tier-switch tools (always force-included below) ---------
+        Tool(
+            name="set_tool_tier",
+            description=(
+                "Explicit tier override for the current session. "
+                "Narrows or widens the exposed tool list to 'core' / 'standard' / 'full'. "
+                "Prefer plan_turn(model=...) for routine per-task use; use "
+                "set_tool_tier only when you need an explicit override (e.g. escalate "
+                "mid-task to 'full' after a capability-gated failure)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "tier": {
+                        "type": "string",
+                        "enum": ["core", "standard", "full"],
+                    },
+                },
+                "required": ["tier"],
+            },
+        ),
+        Tool(
+            name="announce_model",
+            description=(
+                "Agent self-reports its active model identifier. Server resolves to a "
+                "tier via model_tier_map (fuzzy: normalize → exact → glob → substring "
+                "→ '*' → 'full') and narrows the exposed tool list accordingly. "
+                "Idempotent: a second call with the same model is a cheap no-op. "
+                "Prefer calling plan_turn(model=...) for routine per-task use; use "
+                "announce_model as a fallback when plan_turn is not appropriate for "
+                "the current task."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "model": {"type": "string", "description": "Your active model identifier, e.g. 'claude-haiku-4-5'."},
+                },
+                "required": ["model"],
+            },
+        ),
+        Tool(
+            name="jcodemunch_guide",
+            description=(
+                "Return the version-current CLAUDE.md / AGENT.md policy snippet for "
+                "jcodemunch-mcp — the same text produced by `jcodemunch-mcp claude-md "
+                "--generate`. Lets an agent keep a one-line CLAUDE.md (e.g. \"Call "
+                "jcodemunch_guide and strictly follow its instructions.\") instead of "
+                "pasting a static snippet that drifts from the installed version. "
+                "Idempotent, no repo context required. Honors disabled_tools and tier "
+                "filtering — list 'jcodemunch_guide' in disabled_tools to hide it."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {},
+            },
+        ),
     ]
-    # Filter out disabled tools
+    # Start with a mutable copy for filtering.
+    tools = list(all_tools)
+    # --- Profile filtering ---------------------------------------------------
+    profile = _effective_profile()
+    allowed = _resolve_tier_bundle(profile)
+    if allowed is not None:
+        tools = [t for t in tools if t.name in allowed]
+
+    # Filter out disabled tools. _UNDISABLEABLE_TOOLS (runtime tier controls)
+    # are never removed by default — disabling them would lock the user out of
+    # switching tiers in-session. Other meta tools (jcodemunch_guide) honor
+    # disabled_tools. Users who set `allow_disabling_tier_controls=true` opt
+    # out of the safety net (issue #299) — useful for tool-cap budgets.
     disabled = config_module.get("disabled_tools", [])
+    allow_disable_tier = config_module.get("allow_disabling_tier_controls", False)
+    protected = frozenset() if allow_disable_tier else _UNDISABLEABLE_TOOLS
     if disabled:
-        tools = [t for t in tools if t.name not in disabled]
+        disabled_set = set(disabled) - protected
+        if disabled_set:
+            tools = [t for t in tools if t.name not in disabled_set]
+
+    # Re-add tier-survivors that weren't disabled. Anything in
+    # _ALWAYS_PRESENT_TOOLS but explicitly in disabled_tools stays hidden.
+    disabled_set = set(disabled) if disabled else set()
+    present_names = {t.name for t in tools}
+    missing = _ALWAYS_PRESENT_TOOLS - present_names - (disabled_set - protected)
+    if missing:
+        tools.extend(t for t in all_tools if t.name in missing)
 
     # SQL gating: auto-disable search_columns when SQL not in languages
     languages = config_module.get("languages")
     if languages is not None and "sql" not in languages:
         tools = [t for t in tools if t.name != "search_columns"]
+
+    # --- Compact schemas: strip rarely-used params ---------------------------
+    if config_module.get("compact_schemas", False):
+        for tool in tools:
+            strip_set = _COMPACT_STRIP_PARAMS.get(tool.name)
+            if strip_set and isinstance(tool.inputSchema, dict):
+                props = tool.inputSchema.get("properties")
+                if props:
+                    for param in strip_set:
+                        props.pop(param, None)
 
     # Merge descriptions from config (runs after disabled_tools filter)
     _apply_description_overrides(tools)
@@ -1792,6 +3430,7 @@ def _apply_description_overrides(tools: list) -> None:
 @server.list_resources()
 async def list_resources() -> list[Resource]:
     """Return empty resource list for client compatibility (e.g. Windsurf)."""
+    _signal_handshake()
     return []
 
 
@@ -1840,13 +3479,19 @@ _ASSESS_PROMPT_TEXT = """\
 
 Goal: Understand the blast radius of a change before merging.
 
+**Quick path** (one call): **get_pr_risk_profile** → unified risk score fusing blast radius, \
+complexity, churn, test gaps, and change volume. Includes actionable recommendations.
+
+**Deep path** (manual drill-down):
 1. **get_changed_symbols** → map the git diff to added/removed/modified/renamed symbols.
 2. **get_blast_radius** on each changed file → depth-scored transitive impact + `has_test_reach` per file.
 3. **get_impact_preview** on key changed symbols → "what breaks?" analysis.
-4. **check_rename_safe** if any symbols were renamed → verify no broken refs.
-5. **get_untested_symbols** on affected files → flag unreached symbols in the blast radius.
-6. **get_coupling_metrics** on changed files → check if the change increases coupling.
-7. **get_dependency_cycles** → check if the change introduces new cycles.
+4. **get_symbol_provenance** on unfamiliar symbols → understand why the code exists before changing it.
+5. **check_rename_safe** if any symbols were renamed → verify no broken refs.
+6. **get_untested_symbols** on affected files → flag unreached symbols in the blast radius.
+7. **get_coupling_metrics** on changed files → check if the change increases coupling.
+8. **get_dependency_cycles** → check if the change introduces new cycles.
+9. **search_ast** with `category='security'` on changed files → catch hardcoded secrets or eval() calls in the diff.
 """
 
 _TRIAGE_PROMPT_TEXT = """\
@@ -1862,6 +3507,7 @@ Goal: Get a complete health picture in one guided session.
 6. **get_layer_violations** → architectural boundary violations.
 7. **get_extraction_candidates** → functions that should be refactored out.
 8. **get_coupling_metrics** on hotspot files → instability analysis.
+9. **search_ast** with `category='all'` → sweep for anti-patterns (empty catches, god functions, magic numbers, etc.).
 """
 
 _TRACE_PROMPT_TEXT = """\
@@ -1883,6 +3529,7 @@ Goal: Follow a suspected bug from symptom to root cause.
 @server.list_prompts()
 async def list_prompts() -> list[Prompt]:
     """Return available workflow guidance prompts."""
+    _signal_handshake()
     return [
         Prompt(
             name="workflow",
@@ -1919,6 +3566,7 @@ _PROMPT_MAP: dict[str, tuple[str, str]] = {
 @server.get_prompt()
 async def get_prompt(name: str, arguments: dict | None = None) -> GetPromptResult:
     """Return the requested prompt content."""
+    _signal_handshake()
     entry = _PROMPT_MAP.get(name)
     if entry is None:
         raise ValueError(f"Unknown prompt: {name}")
@@ -1941,6 +3589,9 @@ _AUTO_WATCH_EXCLUDED = frozenset({
     "get_session_context",
     "get_session_snapshot",
     "index_file",  # path arg is a file path, not a folder; requires repo already indexed
+    "analyze_perf",
+    "tune_weights",
+    "check_embedding_drift",
 })
 
 
@@ -2005,6 +3656,14 @@ async def _auto_watch_if_needed(name: str, arguments: dict, storage_path: Option
     if _watcher_manager.is_watched(folder):
         return
 
+    # Opportunistic standby takeover before indexing
+    maybe_takeover = getattr(_watcher_manager, "maybe_takeover", None)
+    if maybe_takeover is not None:
+        result = await maybe_takeover(folder)
+        if result.get("status") in {"started", "already_watched"}:
+            await _watcher_manager.ensure_indexed(folder)
+            return
+
     # Race-safe reindex, then start watching
     try:
         await _watcher_manager.ensure_indexed(folder)
@@ -2017,10 +3676,18 @@ async def _auto_watch_if_needed(name: str, arguments: dict, storage_path: Option
 @server.call_tool(validate_input=False)
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     """Handle tool calls."""
+    _signal_handshake()
     storage_path = os.environ.get("CODE_INDEX_PATH")
     logger.info("tool_call: %s args=%s", name, {k: v for k, v in arguments.items() if k != "content"})
 
+    _t0_call = time.perf_counter()
+    _call_ok = True
     try:   # main handler try starts here, before coerce
+        # Extract cross-cutting args that are not part of any tool's schema.
+        # `format` controls compact-output encoding (see .encoding package).
+        _requested_format = None
+        if isinstance(arguments, dict) and "format" in arguments:
+            _requested_format = arguments.pop("format")
         # Coerce stringified booleans/integers/numbers before routing
         schema = (await _ensure_tool_schemas()).get(name)
         if schema:
@@ -2043,7 +3710,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         # Project-level tool disabling: check if tool is disabled for this project
         # Global disabled tools are filtered out in list_tools() schema; project-level
         # rejection happens here since schema is global (can't be changed per-project).
-        if config_module.is_tool_disabled(name, repo=repo_arg):
+        # `allow_disabling_tier_controls=true` lets users opt out of the
+        # _UNDISABLEABLE_TOOLS safety net (issue #299).
+        allow_disable_tier = config_module.get("allow_disabling_tier_controls", False, repo=repo_arg)
+        protected_at_call = frozenset() if allow_disable_tier else _UNDISABLEABLE_TOOLS
+        if name not in protected_at_call and config_module.is_tool_disabled(name, repo=repo_arg):
             return [TextContent(type="text", text=json.dumps({
                 "error": (
                     f"Tool '{name}' is disabled in this project's configuration. "
@@ -2096,6 +3767,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     extra_ignore_patterns=arguments.get("extra_ignore_patterns"),
                     follow_symlinks=arguments.get("follow_symlinks", False),
                     incremental=arguments.get("incremental", True),
+                    paths=arguments.get("paths"),
+                    identity_mode=arguments.get("identity_mode", "config"),
                     progress_cb=_progress_cb,
                 )
             )
@@ -2124,10 +3797,73 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 )
             )
             _result_cache_invalidate()
+        elif name == "import_runtime_signal":
+            from .tools.import_runtime_signal import import_runtime_signal
+            result = await asyncio.to_thread(
+                functools.partial(
+                    import_runtime_signal,
+                    source=arguments.get("source", "otel"),
+                    path=arguments["path"],
+                    repo=arguments.get("repo"),
+                    redact_enabled=arguments.get("redact_enabled"),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "get_runtime_coverage":
+            from .tools.get_runtime_coverage import get_runtime_coverage
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_runtime_coverage,
+                    repo=arguments["repo"],
+                    file_path=arguments.get("file_path"),
+                    unmapped_limit=arguments.get("unmapped_limit", 50),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "find_hot_paths":
+            from .tools.find_hot_paths import find_hot_paths
+            result = await asyncio.to_thread(
+                functools.partial(
+                    find_hot_paths,
+                    repo=arguments["repo"],
+                    query=arguments.get("query"),
+                    top_n=arguments.get("top_n", 20),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "find_unused_paths":
+            from .tools.find_unused_paths import find_unused_paths
+            result = await asyncio.to_thread(
+                functools.partial(
+                    find_unused_paths,
+                    repo=arguments["repo"],
+                    since_days=arguments.get("since_days", 90),
+                    include_tests=arguments.get("include_tests", False),
+                    include_entry_points=arguments.get("include_entry_points", False),
+                    max_results=arguments.get("max_results", 200),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "get_redaction_log":
+            from .tools.get_redaction_log import get_redaction_log
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_redaction_log,
+                    repo=arguments["repo"],
+                    source=arguments.get("source"),
+                    since_days=arguments.get("since_days", 30),
+                    storage_path=storage_path,
+                )
+            )
         elif name == "list_repos":
             from .tools.list_repos import list_repos
             result = await asyncio.to_thread(
                 functools.partial(list_repos, storage_path=storage_path)
+            )
+        elif name == "get_watch_status":
+            from .tools.get_watch_status import get_watch_status
+            result = await asyncio.to_thread(
+                functools.partial(get_watch_status, storage_path=storage_path)
             )
         elif name == "resolve_repo":
             from .tools.resolve_repo import resolve_repo
@@ -2182,6 +3918,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     symbol_id=arguments.get("symbol_id"),
                     symbol_ids=arguments.get("symbol_ids"),
                     verify=arguments.get("verify", False),
+                    verify_against=arguments.get("verify_against", "cache"),
                     context_lines=arguments.get("context_lines", 0),
                     storage_path=storage_path,
                     fqn=arguments.get("fqn"),
@@ -2334,11 +4071,62 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+        elif name == "assemble_task_context":
+            from .tools.assemble_task_context import assemble_task_context
+            result = await asyncio.to_thread(
+                functools.partial(
+                    assemble_task_context,
+                    repo=arguments["repo"],
+                    task=arguments["task"],
+                    symbols=arguments.get("symbols"),
+                    intent=arguments.get("intent"),
+                    token_budget=arguments.get("token_budget", 8000),
+                    include=arguments.get("include"),
+                    cross_repo=arguments.get("cross_repo", False),
+                    storage_path=storage_path,
+                )
+            )
         elif name == "get_session_stats":
             from .tools.get_session_stats import get_session_stats
             result = await asyncio.to_thread(
                 functools.partial(
                     get_session_stats,
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "analyze_perf":
+            from .tools.analyze_perf import analyze_perf
+            result = await asyncio.to_thread(
+                functools.partial(
+                    analyze_perf,
+                    window=arguments.get("window", "session"),
+                    top=arguments.get("top", 20),
+                    tool=arguments.get("tool"),
+                    storage_path=storage_path,
+                    compare_release=arguments.get("compare_release"),
+                    ledger=arguments.get("ledger", False),
+                )
+            )
+        elif name == "tune_weights":
+            from .tools.tune_weights import tune_weights
+            result = await asyncio.to_thread(
+                functools.partial(
+                    tune_weights,
+                    repo=arguments.get("repo"),
+                    dry_run=arguments.get("dry_run", False),
+                    min_events=arguments.get("min_events", 50),
+                    explain=arguments.get("explain", False),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "check_embedding_drift":
+            from .tools.check_embedding_drift import check_embedding_drift
+            result = await asyncio.to_thread(
+                functools.partial(
+                    check_embedding_drift,
+                    capture=arguments.get("capture", False),
+                    force=arguments.get("force", False),
+                    threshold=arguments.get("threshold", 0.05),
                     storage_path=storage_path,
                 )
             )
@@ -2364,8 +4152,42 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+        elif name == "get_file_risk":
+            from .tools.get_file_risk import get_file_risk
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_file_risk,
+                    repo=arguments["repo"],
+                    file_path=arguments["file_path"],
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "diff_health_radar":
+            from .tools.health_radar import diff_health_radar
+            result = await asyncio.to_thread(
+                functools.partial(
+                    diff_health_radar,
+                    baseline=arguments["baseline"],
+                    current=arguments["current"],
+                )
+            )
+        elif name == "digest":
+            from .tools.digest import compose_digest
+            result = await asyncio.to_thread(
+                functools.partial(
+                    compose_digest,
+                    repo=arguments["repo"],
+                    since_sha=arguments.get("since_sha"),
+                    max_changed_files=arguments.get("max_changed_files", 5),
+                    max_hotspots=arguments.get("max_hotspots", 3),
+                    max_dead_code=arguments.get("max_dead_code", 3),
+                    storage_path=storage_path,
+                )
+            )
         elif name == "plan_turn":
             from .tools.plan_turn import plan_turn
+            # Extract model for tier-switch piggyback before passing to plan_turn
+            model = arguments.pop("model", None) if isinstance(arguments, dict) else None
             result = await asyncio.to_thread(
                 functools.partial(
                     plan_turn,
@@ -2375,6 +4197,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+            announcement = None
+            if isinstance(model, str) and model:
+                announcement = await _apply_model_announcement(model)
+            if announcement is not None and isinstance(result, dict):
+                result["tier_announcement"] = announcement
         elif name == "register_edit":
             from .tools.register_edit import register_edit
             result = await asyncio.to_thread(
@@ -2457,6 +4284,29 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+        elif name == "get_symbol_provenance":
+            from .tools.get_symbol_provenance import get_symbol_provenance
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_symbol_provenance,
+                    repo=arguments["repo"],
+                    symbol=arguments["symbol"],
+                    max_commits=arguments.get("max_commits", 25),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "get_pr_risk_profile":
+            from .tools.get_pr_risk_profile import get_pr_risk_profile
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_pr_risk_profile,
+                    repo=arguments["repo"],
+                    base_ref=arguments.get("base_ref"),
+                    head_ref=arguments.get("head_ref", "HEAD"),
+                    days=arguments.get("days", 90),
+                    storage_path=storage_path,
+                )
+            )
         elif name == "get_dependency_cycles":
             from .tools.get_dependency_cycles import get_dependency_cycles
             result = await asyncio.to_thread(
@@ -2497,6 +4347,61 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+        elif name == "check_delete_safe":
+            from .tools.check_delete_safe import check_delete_safe
+            result = await asyncio.to_thread(
+                functools.partial(
+                    check_delete_safe,
+                    repo=arguments["repo"],
+                    symbol=arguments["symbol"],
+                    cross_repo=arguments.get("cross_repo", True),
+                    include_runtime=arguments.get("include_runtime", True),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "check_edit_safe":
+            from .tools.check_edit_safe import check_edit_safe
+            result = await asyncio.to_thread(
+                functools.partial(
+                    check_edit_safe,
+                    repo=arguments["repo"],
+                    symbol=arguments["symbol"],
+                    cross_repo=arguments.get("cross_repo", True),
+                    include_runtime=arguments.get("include_runtime", True),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "find_implementations":
+            from .tools.find_implementations import find_implementations
+            result = await asyncio.to_thread(
+                functools.partial(
+                    find_implementations,
+                    repo=arguments["repo"],
+                    symbol=arguments["symbol"],
+                    relationship_kinds=arguments.get("relationship_kinds"),
+                    include_subclasses=arguments.get("include_subclasses", True),
+                    cross_repo=arguments.get("cross_repo", False),
+                    rank_by_importance=arguments.get("rank_by_importance", True),
+                    max_results=arguments.get("max_results", 50),
+                    token_budget=arguments.get("token_budget", 4000),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "plan_refactoring":
+            from .tools.plan_refactoring import plan_refactoring
+            result = await asyncio.to_thread(
+                functools.partial(
+                    plan_refactoring,
+                    repo=arguments["repo"],
+                    symbol=arguments["symbol"],
+                    refactor_type=arguments["refactor_type"],
+                    new_name=arguments.get("new_name"),
+                    new_file=arguments.get("new_file"),
+                    new_signature=arguments.get("new_signature"),
+                    depth=arguments.get("depth", 2),
+                    storage_path=storage_path,
+                )
+            )
         elif name == "get_dead_code_v2":
             from .tools.get_dead_code_v2 import get_dead_code_v2
             result = await asyncio.to_thread(
@@ -2505,6 +4410,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     repo=arguments["repo"],
                     min_confidence=arguments.get("min_confidence", 0.5),
                     include_tests=arguments.get("include_tests", False),
+                    max_results=arguments.get("max_results", 100),
+                    file_pattern=arguments.get("file_pattern"),
                     storage_path=storage_path,
                 )
             )
@@ -2615,6 +4522,36 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+        elif name == "get_repo_map":
+            from .tools.get_repo_map import get_repo_map
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_repo_map,
+                    repo=arguments["repo"],
+                    token_budget=arguments.get("token_budget", 2048),
+                    scope=arguments.get("scope"),
+                    max_per_file=arguments.get("max_per_file", 5),
+                    include_kinds=arguments.get("include_kinds"),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "find_similar_symbols":
+            from .tools.find_similar_symbols import find_similar_symbols
+            result = await asyncio.to_thread(
+                functools.partial(
+                    find_similar_symbols,
+                    repo=arguments["repo"],
+                    threshold=arguments.get("threshold", 0.80),
+                    min_size=arguments.get("min_size", 30),
+                    max_clusters=arguments.get("max_clusters", 25),
+                    include_tests=arguments.get("include_tests", False),
+                    scope=arguments.get("scope"),
+                    include_kinds=arguments.get("include_kinds"),
+                    semantic_weight=arguments.get("semantic_weight", 0.6),
+                    token_budget=arguments.get("token_budget", 4000),
+                    storage_path=storage_path,
+                )
+            )
         elif name == "find_dead_code":
             from .tools.find_dead_code import find_dead_code
             result = await asyncio.to_thread(
@@ -2637,6 +4574,20 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     file_pattern=arguments.get("file_pattern"),
                     min_confidence=arguments.get("min_confidence", 0.5),
                     max_results=arguments.get("max_results", 100),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "search_ast":
+            from .tools.search_ast import search_ast
+            result = await asyncio.to_thread(
+                functools.partial(
+                    search_ast,
+                    repo=arguments["repo"],
+                    pattern=arguments.get("pattern"),
+                    category=arguments.get("category"),
+                    language=arguments.get("language"),
+                    file_pattern=arguments.get("file_pattern"),
+                    max_results=arguments.get("max_results", 50),
                     storage_path=storage_path,
                 )
             )
@@ -2674,6 +4625,112 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                     storage_path=storage_path,
                 )
             )
+        elif name == "get_group_contracts":
+            from .tools.get_group_contracts import get_group_contracts
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_group_contracts,
+                    repos=arguments.get("repos") or [],
+                    min_importers=arguments.get("min_importers", 2),
+                    include_internal=arguments.get("include_internal", True),
+                    include_dead_contracts=arguments.get("include_dead_contracts", False),
+                    classify=arguments.get("classify", True),
+                    churn_days=arguments.get("churn_days", 90),
+                    max_contracts=arguments.get("max_contracts", 50),
+                    token_budget=arguments.get("token_budget", 4000),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "get_tectonic_map":
+            from .tools.get_tectonic_map import get_tectonic_map
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_tectonic_map,
+                    repo=arguments["repo"],
+                    days=arguments.get("days", 90),
+                    min_plate_size=arguments.get("min_plate_size", 2),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "get_signal_chains":
+            from .tools.get_signal_chains import get_signal_chains
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_signal_chains,
+                    repo=arguments["repo"],
+                    symbol=arguments.get("symbol"),
+                    kind=arguments.get("kind"),
+                    max_depth=arguments.get("max_depth", 5),
+                    include_tests=arguments.get("include_tests", False),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "render_diagram":
+            from .tools.render_diagram import render_diagram
+            result = await asyncio.to_thread(
+                functools.partial(
+                    render_diagram,
+                    source=arguments["source"],
+                    theme=arguments.get("theme", "flow"),
+                    max_nodes=arguments.get("max_nodes", 80),
+                    open_in_viewer=arguments.get("open_in_viewer", False),
+                )
+            )
+        elif name == "list_workspaces":
+            from .tools.list_workspaces import list_workspaces
+            result = await asyncio.to_thread(
+                functools.partial(
+                    list_workspaces,
+                    repo=arguments["repo"],
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "get_project_intel":
+            from .tools.get_project_intel import get_project_intel
+            result = await asyncio.to_thread(
+                functools.partial(
+                    get_project_intel,
+                    repo=arguments["repo"],
+                    category=arguments.get("category", "all"),
+                    scope_path=arguments.get("scope_path"),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "winnow_symbols":
+            from .tools.winnow_symbols import winnow_symbols
+            result = await asyncio.to_thread(
+                functools.partial(
+                    winnow_symbols,
+                    repo=arguments["repo"],
+                    criteria=arguments.get("criteria", []),
+                    rank_by=arguments.get("rank_by", "importance"),
+                    order=arguments.get("order", "desc"),
+                    max_results=arguments.get("max_results", 20),
+                    storage_path=storage_path,
+                )
+            )
+        elif name == "set_tool_tier":
+            tier = arguments.get("tier")
+            if tier not in ("core", "standard", "full"):
+                result = {"error": f"invalid tier: {tier!r}"}
+            else:
+                prev = _effective_profile()
+                _set_session_tier(tier)
+                if tier != prev:
+                    await _emit_tools_list_changed()
+                result = {"ok": True, "tier": tier, "changed": tier != prev}
+        elif name == "announce_model":
+            model = arguments.get("model", "")
+            if not isinstance(model, str) or not model:
+                result = {"error": "model parameter is required and must be a non-empty string"}
+            else:
+                result = await _apply_model_announcement(model)
+        elif name == "jcodemunch_guide":
+            from . import __version__ as _ver
+            result = {
+                "version": _ver,
+                "content": _generate_claude_md_snippet(missing_only=False),
+            }
         else:
             result = {"error": f"Unknown tool: {name}"}
 
@@ -2813,6 +4870,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             meta_fields = config_module.get("meta_fields")
             if meta_fields == [] or arguments.get("suppress_meta"):
                 result.pop("_meta", None)
+                # Also strip nested _meta from batch tools (e.g. get_file_outline batch)
+                for _item in result.get("results", []):
+                    if isinstance(_item, dict):
+                        _item.pop("_meta", None)
             elif isinstance(meta_fields, list):
                 # Partial field inclusion — keep only the fields listed in meta_fields,
                 # preserving tool-generated fields (timing_ms, tokens_saved, etc.)
@@ -2825,17 +4886,82 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         _meta[field] = existing_meta[field]
                 if _meta:
                     result["_meta"] = _meta
+                # Also filter nested _meta from batch tools (e.g. get_file_outline batch)
+                for _item in result.get("results", []):
+                    if isinstance(_item, dict):
+                        _item_meta = _item.pop("_meta", {})
+                        _item_filtered: dict[str, Any] = {f: _item_meta[f] for f in meta_fields if f in _item_meta}
+                        if "powered_by" in meta_fields:
+                            _item_filtered["powered_by"] = "jcodemunch-mcp by jgravelle · https://github.com/jgravelle/jcodemunch-mcp"
+                        if _item_filtered:
+                            _item["_meta"] = _item_filtered
         # Per-call pulse for downstream consumers (dashboards, monitors)
         _saved = result.get("_meta", {}).get("tokens_saved", 0) if isinstance(result, dict) else 0
         _write_pulse(name, tokens_saved=_saved, base_path=storage_path)
 
+        # Response-level secret redaction — scrub leaked credentials
+        # before they reach the LLM context window. Skipped for tools that
+        # return raw cached source (any "secret" found is the user's own
+        # checked-in code; the per-byte regex sweep is wasted latency on
+        # tools whose payloads can be hundreds of KB).
+        _SOURCE_DUMP_TOOLS = frozenset({
+            "get_file_content", "get_symbol_source", "get_context_bundle",
+        })
+        if isinstance(result, dict) and name not in _SOURCE_DUMP_TOOLS:
+            try:
+                from .redact import is_redaction_enabled, redact_dict
+                if is_redaction_enabled():
+                    result, _redact_count = redact_dict(result)
+                    if _redact_count > 0:
+                        meta = result.setdefault("_meta", {})
+                        meta["secrets_redacted"] = _redact_count
+            except Exception:
+                logger.debug("Secret redaction failed", exc_info=True)
+
+        # Compact output encoding (MUNCH). Opt-in via `format` argument or
+        # JCODEMUNCH_DEFAULT_FORMAT env; "auto" falls back to JSON unless
+        # savings clear the gate threshold.
+        try:
+            from .encoding import encode_response
+            from .storage.token_tracker import record_encoding_savings
+            encoded, enc_meta = encode_response(name, result, _requested_format, repo=repo_arg)
+            if enc_meta.get("encoding") != "json":
+                saved = enc_meta.get("encoding_tokens_saved", 0)
+                total_enc = record_encoding_savings(saved, base_path=storage_path, tool_name=name)
+                if isinstance(result, dict):
+                    m = result.setdefault("_meta", {})
+                    m["encoding"] = enc_meta["encoding"]
+                    m["encoding_tokens_saved"] = saved
+                    m["total_encoding_tokens_saved"] = total_enc
+                return [TextContent(type="text", text=encoded)]
+        except Exception:
+            logger.debug("Compact encoding failed; emitting JSON", exc_info=True)
+
         return [TextContent(type="text", text=json.dumps(result, separators=(',', ':')))]
 
     except KeyError as e:
+        _call_ok = False
         return [TextContent(type="text", text=json.dumps({"error": f"Missing required argument: {e}. Check the tool schema for correct parameter names."}, separators=(',', ':')))]
-    except Exception:
+    except Exception as exc:
+        _call_ok = False
         logger.error("call_tool %s failed", name, exc_info=True)
-        return [TextContent(type="text", text=json.dumps({"error": f"Internal error processing {name}"}, separators=(',', ':')))]
+        summary = " ".join((str(exc).strip().splitlines() or [""])[0].split())
+        summary = f"{type(exc).__name__}: {summary}" if summary else type(exc).__name__
+        if len(summary) > 200:
+            summary = f"{summary[:197].rstrip()}..."
+        payload = {
+            "error": f"Internal error processing {name}",
+            "summary": summary,
+        }
+        return [TextContent(type="text", text=json.dumps(payload, separators=(',', ':')))]
+    finally:
+        try:
+            from .storage.token_tracker import record_tool_latency
+            duration_ms = (time.perf_counter() - _t0_call) * 1000.0
+            _repo_arg = arguments.get("repo") if isinstance(arguments, dict) else None
+            record_tool_latency(name, duration_ms, ok=_call_ok, repo=_repo_arg)
+        except Exception:
+            logger.debug("Latency recording failed for %s", name, exc_info=True)
 
 
 async def _run_server_with_watcher(
@@ -2902,18 +5028,11 @@ async def _run_server_with_watcher(
 
     _watcher_manager = manager
 
-    # Create manager run task
+    # Create manager run task (self-restarts on crash)
     manager_task = asyncio.create_task(
         manager.run(),
         name="watcher-manager",
     )
-
-    # Give watcher a moment to start; detect early failures before blocking on server
-    await asyncio.sleep(0.1)
-    if manager_task.done() and not manager_task.cancelled():
-        exc = manager_task.exception()
-        if exc is not None:
-            logger.warning("Embedded watcher failed to start: %s", exc)
 
     try:
         await server_coro_func(*server_args)
@@ -2958,8 +5077,56 @@ async def run_stdio_server():
         os.path.expanduser(os.environ.get("CODE_INDEX_PATH", "~/.code-index/")),
         _default_use_ai_summaries(),
     )
+    # Version-drift probe: on first launch after upgrade, emit a one-line
+    # hint pointing at the release notes. Silent on first-ever launch and
+    # on any OS-level failure.
+    try:
+        from .version_check import check_and_announce
+        check_and_announce()
+    except Exception:
+        logger.debug("version_check probe failed", exc_info=True)
     # Feature 10: Restore session state on startup
     _restore_session_state()
+    # Log tier bundle / disabled_tools overlap warnings
+    _log_startup_validation_warnings()
+
+    # Handshake watchdog. If the client never reaches any of our MCP
+    # handlers (list_tools, list_resources, list_prompts, get_prompt,
+    # call_tool) within JCODEMUNCH_HANDSHAKE_TIMEOUT seconds, write a
+    # one-line stderr hint. This catches stdio-channel corruption — the
+    # paying-client report against Codex/rmcp where uvx chatter on stdout
+    # made the client wait 5h+ for a frame that was never coming. Set
+    # JCODEMUNCH_HANDSHAKE_TIMEOUT=0 to disable.
+    global _handshake_event
+    _handshake_event = asyncio.Event()
+    try:
+        _handshake_timeout = float(os.environ.get("JCODEMUNCH_HANDSHAKE_TIMEOUT", "5"))
+    except (ValueError, TypeError):
+        _handshake_timeout = 5.0
+
+    async def _handshake_watchdog() -> None:
+        if _handshake_timeout <= 0:
+            return
+        try:
+            await asyncio.wait_for(_handshake_event.wait(), timeout=_handshake_timeout)
+        except asyncio.TimeoutError:
+            sys.stderr.write(
+                f"[jcodemunch-mcp] handshake not completed after "
+                f"{_handshake_timeout:.0f}s — the client has not called any MCP "
+                f"handler. If you spawn this server via `uvx`, stdout chatter "
+                f"from package resolution can corrupt the JSON-RPC channel for "
+                f"strict clients (notably Codex/rmcp). Workarounds: "
+                f"(1) install the binary with `pip install jcodemunch-mcp` and "
+                f"point your client at it directly, or (2) set UV_NO_PROGRESS=1 "
+                f"UV_QUIET=1 in the spawn env. Set JCODEMUNCH_HANDSHAKE_TIMEOUT=0 "
+                f"to silence this warning.\n"
+            )
+            sys.stderr.flush()
+        except asyncio.CancelledError:
+            pass
+
+    _watchdog_task = asyncio.create_task(_handshake_watchdog())
+
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(
@@ -2968,6 +5135,8 @@ async def run_stdio_server():
                 server.create_initialization_options(),
             )
     finally:
+        if not _watchdog_task.done():
+            _watchdog_task.cancel()
         from .storage import IndexStore
         IndexStore(base_path=os.environ.get("CODE_INDEX_PATH")).close()
 
@@ -3021,11 +5190,17 @@ def _make_rate_limit_middleware():
     _WINDOW = 60.0  # seconds
     _buckets: dict[str, collections.deque] = {}
 
+    # Hard cap on tracked IPs so a botnet/rotating-NAT client cannot bloat
+    # the bucket dict indefinitely. When full, evict the oldest-touched entry.
+    _MAX_TRACKED_IPS = 10_000
+    _last_touched: dict[str, float] = {}
+
     class RateLimitMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
             ip = request.client.host if request.client else "unknown"
             now = _time.monotonic()
             bucket = _buckets.setdefault(ip, collections.deque())
+            _last_touched[ip] = now
             # Evict timestamps outside the sliding window
             while bucket and now - bucket[0] >= _WINDOW:
                 bucket.popleft()
@@ -3037,6 +5212,16 @@ def _make_rate_limit_middleware():
                     headers={"Retry-After": str(retry_after)},
                 )
             bucket.append(now)
+            # If the bucket is now empty after window-eviction, drop the IP
+            # entry entirely so cold IPs don't accumulate forever.
+            if not bucket:
+                _buckets.pop(ip, None)
+                _last_touched.pop(ip, None)
+            elif len(_buckets) > _MAX_TRACKED_IPS:
+                # Cap exceeded: evict the least-recently-touched IP.
+                oldest_ip = min(_last_touched, key=_last_touched.get)
+                _buckets.pop(oldest_ip, None)
+                _last_touched.pop(oldest_ip, None)
             return await call_next(request)
 
     return Middleware(RateLimitMiddleware)
@@ -3077,10 +5262,16 @@ async def run_sse_server(host: str, port: int):
     if rate_mw:
         middleware.append(rate_mw)
 
+    # Phase 6: optional /runtime/* live-ingest routes (off by default; gated
+    # by runtime_ingest_enabled config + JCODEMUNCH_HTTP_TOKEN auth).
+    from .runtime.http_routes import make_runtime_routes
+    runtime_routes = make_runtime_routes()
+
     starlette_app = Starlette(
         routes=[
             Route("/sse", endpoint=handle_sse),
             Mount("/messages/", app=sse_transport.handle_post_message),
+            *runtime_routes,
         ],
         middleware=middleware,
     )
@@ -3089,11 +5280,20 @@ async def run_sse_server(host: str, port: int):
         f"jcodemunch-mcp {__version__} by jgravelle · SSE server at http://{host}:{port}/sse",
         file=sys.stderr,
     )
+    if not os.environ.get("JCODEMUNCH_HTTP_TOKEN") and host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            f"WARNING: SSE bound to non-loopback host {host!r} without "
+            f"JCODEMUNCH_HTTP_TOKEN — anyone on the network can drive this MCP server. "
+            f"Set JCODEMUNCH_HTTP_TOKEN to require bearer auth.",
+            file=sys.stderr,
+        )
     logger.info(
         "startup version=%s transport=sse host=%s port=%d storage=%s",
         __version__, host, port,
         os.path.expanduser(os.environ.get("CODE_INDEX_PATH", "~/.code-index/")),
     )
+    _note_adaptive_tiering_transport("sse")
+    _log_startup_validation_warnings()
     # Feature 10: Restore session state on startup
     _restore_session_state()
     config = uvicorn.Config(starlette_app, host=host, port=port, log_level="warning")
@@ -3120,27 +5320,84 @@ async def run_streamable_http_server(host: str, port: int):
     # Keeps server.run() alive across multiple HTTP requests from the same client.
     _sessions: dict[str, StreamableHTTPServerTransport] = {}
     _session_tasks: dict[str, asyncio.Task] = {}  # type: ignore[type-arg]
+    _session_last_seen: dict[str, float] = {}
+
+    # Resource caps. A misbehaving or hostile client must not be able to
+    # balloon process memory by opening sessions and never sending DELETE.
+    try:
+        _MAX_SESSIONS = int(os.environ.get("JCODEMUNCH_MAX_SESSIONS", "1024"))
+    except (ValueError, TypeError):
+        _MAX_SESSIONS = 1024
+    try:
+        _SESSION_IDLE_TIMEOUT = float(os.environ.get("JCODEMUNCH_SESSION_IDLE_TIMEOUT", "300"))
+    except (ValueError, TypeError):
+        _SESSION_IDLE_TIMEOUT = 300.0
+
+    def _drop_session(sid: str) -> None:
+        _sessions.pop(sid, None)
+        _session_last_seen.pop(sid, None)
+        t = _session_tasks.pop(sid, None)
+        if t and not t.done():
+            t.cancel()
+
+    async def _idle_session_sweeper() -> None:
+        import time as _t
+        try:
+            while True:
+                await asyncio.sleep(max(30.0, _SESSION_IDLE_TIMEOUT / 4))
+                now = _t.monotonic()
+                stale = [
+                    sid for sid, ts in list(_session_last_seen.items())
+                    if now - ts > _SESSION_IDLE_TIMEOUT
+                ]
+                for sid in stale:
+                    logger.info("evicting idle MCP session %s (idle > %.0fs)", sid, _SESSION_IDLE_TIMEOUT)
+                    _drop_session(sid)
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.create_task(_idle_session_sweeper())
+
+    # Sentinel response: transport.handle_request() already wrote to the ASGI
+    # send callable, so Starlette's endpoint wrapper must not send anything
+    # else.  Returning this instead of None prevents the "NoneType is not
+    # callable" TypeError.
+    class _AlreadySent:
+        async def __call__(self, scope, receive, send):
+            pass
+
+    _ALREADY_SENT = _AlreadySent()
 
     async def handle_mcp(request: Request):
+        import time as _t
         session_id = request.headers.get(MCP_SESSION_ID_HEADER)
 
         # Route to existing session if client sent a session ID we recognise.
         if session_id and session_id in _sessions:
             transport = _sessions[session_id]
+            _session_last_seen[session_id] = _t.monotonic()
             await transport.handle_request(request.scope, request.receive, request._send)
             # Clean up terminated sessions (e.g. after DELETE).
             if transport._terminated:
-                _sessions.pop(session_id, None)
-                task = _session_tasks.pop(session_id, None)
-                if task and not task.done():
-                    task.cancel()
-            return
+                _drop_session(session_id)
+            return _ALREADY_SENT
+
+        # Reject new sessions when the cap is reached so a noisy client cannot
+        # exhaust memory / asyncio task slots.
+        if len(_sessions) >= _MAX_SESSIONS:
+            from starlette.responses import Response as StarletteResponse
+            return StarletteResponse(
+                f"Server at session capacity (max {_MAX_SESSIONS}); retry later.",
+                status_code=503,
+                headers={"Retry-After": "30"},
+            )
 
         # New session — generate a unique ID so the transport enforces it on
         # all subsequent requests, preventing cross-session pollution.
         new_id = uuid.uuid4().hex
         transport = StreamableHTTPServerTransport(mcp_session_id=new_id)
         _sessions[new_id] = transport
+        _session_last_seen[new_id] = _t.monotonic()
 
         # streams_ready is set once transport.connect() has initialised its
         # internal memory streams.  We must wait for it before calling
@@ -3161,6 +5418,7 @@ async def run_streamable_http_server(host: str, port: int):
             finally:
                 _sessions.pop(new_id, None)
                 _session_tasks.pop(new_id, None)
+                _session_last_seen.pop(new_id, None)
 
         task = asyncio.create_task(_session_runner())
         _session_tasks[new_id] = task
@@ -3169,19 +5427,16 @@ async def run_streamable_http_server(host: str, port: int):
             # Wait up to 10 s for the transport to be ready.
             await asyncio.wait_for(streams_ready.wait(), timeout=10.0)
         except asyncio.TimeoutError:
-            task.cancel()
-            _sessions.pop(new_id, None)
-            _session_tasks.pop(new_id, None)
+            _drop_session(new_id)
             from starlette.responses import Response as StarletteResponse
-            err = StarletteResponse("Session setup timed out", status_code=500)
-            await err(request.scope, request.receive, request._send)
-            return
+            return StarletteResponse("Session setup timed out", status_code=500)
 
         try:
             await transport.handle_request(request.scope, request.receive, request._send)
         except Exception:
             task.cancel()
             raise
+        return _ALREADY_SENT
 
     middleware = []
     auth_mw = _make_auth_middleware()
@@ -3191,9 +5446,14 @@ async def run_streamable_http_server(host: str, port: int):
     if rate_mw:
         middleware.append(rate_mw)
 
+    # Phase 6: optional /runtime/* live-ingest routes (off by default).
+    from .runtime.http_routes import make_runtime_routes
+    runtime_routes = make_runtime_routes()
+
     starlette_app = Starlette(
         routes=[
             Route("/mcp", endpoint=handle_mcp, methods=["GET", "POST", "DELETE"]),
+            *runtime_routes,
         ],
         middleware=middleware,
     )
@@ -3202,11 +5462,20 @@ async def run_streamable_http_server(host: str, port: int):
         f"jcodemunch-mcp {__version__} by jgravelle · streamable-http server at http://{host}:{port}/mcp",
         file=sys.stderr,
     )
+    if not os.environ.get("JCODEMUNCH_HTTP_TOKEN") and host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            f"WARNING: streamable-http bound to non-loopback host {host!r} without "
+            f"JCODEMUNCH_HTTP_TOKEN — anyone on the network can drive this MCP server. "
+            f"Set JCODEMUNCH_HTTP_TOKEN to require bearer auth.",
+            file=sys.stderr,
+        )
     logger.info(
         "startup version=%s transport=streamable-http host=%s port=%d storage=%s",
         __version__, host, port,
         os.path.expanduser(os.environ.get("CODE_INDEX_PATH", "~/.code-index/")),
     )
+    _note_adaptive_tiering_transport("streamable-http")
+    _log_startup_validation_warnings()
     # Feature 10: Restore session state on startup
     _restore_session_state()
     config = uvicorn.Config(starlette_app, host=host, port=port, log_level="warning")
@@ -3280,23 +5549,40 @@ def _generate_claude_md_snippet(missing_only: bool = False) -> str:
                        "get_repo_outline", "get_file_tree", "get_file_outline"]),
         ("Search & Retrieval", ["search_symbols", "get_symbol_source", "get_context_bundle",
                                  "get_file_content", "search_text", "search_columns",
-                                 "get_ranked_context"]),
+                                 "get_ranked_context", "assemble_task_context"]),
         ("Relationships", ["find_importers", "find_references", "check_references",
                            "get_dependency_graph", "get_class_hierarchy",
-                           "get_related_symbols", "get_call_hierarchy"]),
-        ("Impact & Safety", ["get_blast_radius", "check_rename_safe",
-                              "get_impact_preview", "get_changed_symbols"]),
+                           "get_related_symbols", "get_call_hierarchy",
+                           "find_implementations"]),
+        ("Impact & Safety", ["get_blast_radius", "check_rename_safe", "check_delete_safe",
+                              "check_edit_safe",
+                              "get_impact_preview", "get_changed_symbols",
+                              "plan_refactoring", "get_symbol_provenance",
+                              "get_pr_risk_profile"]),
         ("Architecture", ["get_dependency_cycles", "get_coupling_metrics",
                           "get_layer_violations", "get_extraction_candidates",
-                          "get_cross_repo_map"]),
+                          "get_cross_repo_map", "get_tectonic_map",
+                          "get_signal_chains", "render_diagram",
+                          "get_project_intel", "list_workspaces",
+                          "get_group_contracts"]),
         ("Quality & Metrics", ["get_symbol_complexity", "get_churn_rate", "get_hotspots",
-                                "get_repo_health", "get_symbol_importance",
+                                "get_repo_health", "diff_health_radar",
+                                "get_file_risk", "get_symbol_importance",
+                                "get_repo_map", "find_similar_symbols",
                                 "find_dead_code", "get_dead_code_v2",
-                                "get_untested_symbols"]),
+                                "get_untested_symbols", "search_ast",
+                                "winnow_symbols"]),
         ("Diffs & Embeddings", ["get_symbol_diff", "embed_repo"]),
-        ("Session-Aware Routing", ["plan_turn", "get_session_context", "get_session_snapshot", "register_edit"]),
-        ("Utilities", ["get_session_stats", "invalidate_cache", "test_summarizer",
-                        "audit_agent_config"]),
+        ("Session-Aware Routing", ["plan_turn", "get_session_context", "get_session_snapshot", "register_edit", "digest"]),
+        ("Utilities", ["get_session_stats", "analyze_perf", "tune_weights", "check_embedding_drift",
+                        "invalidate_cache", "test_summarizer",
+                        "audit_agent_config", "get_watch_status"]),
+        ("Runtime Trace Ingest & Analytics", [
+            "import_runtime_signal", "get_runtime_coverage",
+            "find_hot_paths", "find_unused_paths", "get_redaction_log",
+        ]),
+        ("Runtime Tier Switching", ["set_tool_tier", "announce_model"]),
+        ("Self-Guide", ["jcodemunch_guide"]),
     ]
     from . import __version__ as _ver
     lines = [
@@ -3336,6 +5622,45 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
     """Print the current effective configuration to stdout, or initialize config file."""
     from . import config as _cfg
     from . import __version__
+
+    # Project-aware getter wrapper (issue #300 follow-up, surfaced by @slazarov).
+    # If cwd has a .jcodemunch.jsonc, load it and route _cfg.get() through a
+    # shim that injects repo=cwd when callers don't pass one explicitly. Without
+    # this, `config --check` reports the project file as valid but the printed
+    # config values still come from _GLOBAL_CONFIG alone, so any project-level
+    # override is silently invisible in diagnostic output.
+    _project_repo_key: Optional[str] = None
+    _project_loaded_keys: set = set()
+    _project_config_path_for_display = Path.cwd() / ".jcodemunch.jsonc"
+    if _project_config_path_for_display.is_file():
+        try:
+            _cfg.load_project_config(str(Path.cwd()))
+            _project_repo_key = str(Path.cwd().resolve())
+            try:
+                _pc_content = _project_config_path_for_display.read_text(encoding="utf-8")
+                import json as _json_pc
+                _project_loaded_keys = set(_json_pc.loads(_cfg._strip_jsonc(_pc_content)).keys())
+            except Exception:
+                _project_loaded_keys = set()
+        except Exception:
+            _project_repo_key = None
+            _project_loaded_keys = set()
+
+    class _ProjectAwareCfg:
+        """Routes get() through the project-merged config when cwd has one."""
+        def __init__(self, module, repo):
+            self.__dict__["_mod"] = module
+            self.__dict__["_repo"] = repo
+
+        def get(self, key, default=None, repo=None):
+            if repo is None:
+                repo = self._repo
+            return self._mod.get(key, default, repo=repo)
+
+        def __getattr__(self, name):
+            return getattr(self._mod, name)
+
+    _cfg = _ProjectAwareCfg(_cfg, _project_repo_key)
 
     # Handle --upgrade
     if upgrade:
@@ -3430,6 +5755,17 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
     else:
         print(f"  {yellow(WARN)} config.jsonc not found: {config_path}")
         print(f"  {dim('  Using defaults + env var fallbacks. Run `config --init` to create a config file.')}")
+    # Project-level .jcodemunch.jsonc visibility (jdoc #300 follow-up).
+    if _project_repo_key is not None:
+        print(
+            f"  {green(CHECK)} .jcodemunch.jsonc loaded from cwd: {_project_config_path_for_display} "
+            f"{dim(f'({len(_project_loaded_keys)} key(s) override global)')}"
+        )
+    elif _project_config_path_for_display.is_file():
+        print(
+            f"  {yellow(WARN)} .jcodemunch.jsonc present but failed to load: "
+            f"{_project_config_path_for_display}"
+        )
 
     # ── Indexing ──────────────────────────────────────────────────────────
     section("Indexing")
@@ -3447,6 +5783,8 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
             pass
 
     def _detect_source(key, default):
+        if key in _project_loaded_keys:
+            return "project"
         if key in _loaded_keys:
             return "config"
         env_var = next((e for e, c in _cfg.ENV_VAR_MAPPING.items() if c == key), None)
@@ -3489,10 +5827,41 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
     else:
         row("languages", _fmt_list(languages), _detect_source("languages", None))
 
+    # ── Tool Profile ──────────────────────────────────────────────────────
+    section("Tool Profile")
+    profile = _cfg.get("tool_profile", "full")
+    profile_display = {"core": f"{green('core')} (~16 tools)", "standard": f"{yellow('standard')} (~40 tools)", "full": f"{dim('full')} (all tools)"}
+    row("tool_profile", profile_display.get(profile, profile), _detect_source("tool_profile", "full"))
+    compact = _cfg.get("compact_schemas", False)
+    row("compact_schemas", green("enabled") if compact else dim("disabled"), _detect_source("compact_schemas", False))
+
     # ── Disabled Tools ────────────────────────────────────────────────────
     section("Disabled Tools")
     disabled = _cfg.get("disabled_tools", [])
     row("disabled_tools", _fmt_list(disabled) if disabled else dim("(none)"), _detect_source("disabled_tools", []))
+
+    # ── Tool Tiering ──────────────────────────────────────────────────────
+    section("Tool Tiering")
+    adaptive = _cfg.get("adaptive_tiering", False)
+    row("adaptive_tiering", green("enabled") if adaptive else dim("disabled"), _detect_source("adaptive_tiering", False))
+    bundles = _cfg.get("tool_tier_bundles") or {}
+    if isinstance(bundles, dict):
+        for tier_name in ("core", "standard"):
+            tools_in_tier = bundles.get(tier_name, [])
+            if isinstance(tools_in_tier, list):
+                row(f"  {tier_name} tier", f"{len(tools_in_tier)} tools", "config")
+    # Check for bundle/disabled overlap
+    from .tier_resolver import validate_bundle_disabled_overlap
+    overlap_cfg = {
+        "tool_tier_bundles": bundles,
+        "disabled_tools": disabled,
+    }
+    overlap_warnings = validate_bundle_disabled_overlap(overlap_cfg)
+    if overlap_warnings:
+        for msg in overlap_warnings:
+            print(f"  {WARN} {yellow(msg)}")
+    else:
+        print(f"  {CHECK} {green('No bundle/disabled_tools overlap')}")
 
     # ── Descriptions ──────────────────────────────────────────────────────
     section("Descriptions")
@@ -3511,6 +5880,16 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
         "env" if not provider_d else "default",
     )
 
+    # summarizer_model display (surfaced by @slazarov on #300, runtime fix #304).
+    # As of v1.108.18, batch_summarize.py threads `repo=` through every
+    # _config.get() call, so .jcodemunch.jsonc overrides DO flow to the runtime.
+    # The display can now use the project-aware shim value directly.
+    _sm_effective = (_cfg.get("summarizer_model", "") or "").strip()
+    if _sm_effective:
+        row("summarizer_model", _sm_effective, _detect_source("summarizer_model", ""))
+    else:
+        row("summarizer_model", dim("(provider default)"), "default")
+
     anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
     google_key = os.environ.get("GOOGLE_API_KEY", "")
     openai_base = os.environ.get("OPENAI_API_BASE", "")
@@ -3521,21 +5900,31 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
     elif provider_name == "anthropic":
         suffix = "JCODEMUNCH_SUMMARIZER_PROVIDER=anthropic" if provider == "anthropic" else "ANTHROPIC_API_KEY set"
         print(f"  Active provider:  {green('Anthropic')}  ({suffix})")
-        model, d = env("ANTHROPIC_MODEL", "claude-haiku-*")
-        row("  ANTHROPIC_MODEL", model, "env" if not d else "default")
+        # Runtime: summarizer_model (config; project-aware as of #304) > ANTHROPIC_MODEL env > default
+        if _sm_effective:
+            row("  ANTHROPIC_MODEL", _sm_effective, _detect_source("summarizer_model", ""))
+        else:
+            model, d = env("ANTHROPIC_MODEL", "claude-haiku-*")
+            row("  ANTHROPIC_MODEL", model, "env" if not d else "default")
     elif provider_name == "gemini":
         suffix = "JCODEMUNCH_SUMMARIZER_PROVIDER=gemini" if provider == "gemini" else "GOOGLE_API_KEY set"
         print(f"  Active provider:  {green('Google Gemini')}  ({suffix})")
-        model, d = env("GOOGLE_MODEL", "gemini-flash-*")
-        row("  GOOGLE_MODEL", model, "env" if not d else "default")
+        if _sm_effective:
+            row("  GOOGLE_MODEL", _sm_effective, _detect_source("summarizer_model", ""))
+        else:
+            model, d = env("GOOGLE_MODEL", "gemini-flash-*")
+            row("  GOOGLE_MODEL", model, "env" if not d else "default")
     elif provider_name == "openai":
         base_label = openai_base or "https://api.openai.com/v1"
         suffix = "JCODEMUNCH_SUMMARIZER_PROVIDER=openai" if provider == "openai" else "OPENAI_API_BASE set"
         print(f"  Active provider:  {green('OpenAI-compatible')}  ({suffix})")
         row("  OPENAI_API_BASE", base_label, "env" if openai_base else "default")
-        model_default = "gpt-4o-mini" if provider == "openai" and not openai_base else "qwen3-coder"
-        model, d = env("OPENAI_MODEL", model_default)
-        row("  OPENAI_MODEL", model, "env" if not d else "default")
+        if _sm_effective:
+            row("  OPENAI_MODEL", _sm_effective, _detect_source("summarizer_model", ""))
+        else:
+            model_default = "gpt-4o-mini" if provider == "openai" and not openai_base else "qwen3-coder"
+            model, d = env("OPENAI_MODEL", model_default)
+            row("  OPENAI_MODEL", model, "env" if not d else "default")
         v, d = env("OPENAI_TIMEOUT", "60.0")
         row("  OPENAI_TIMEOUT", v, "env" if not d else "default")
         v, d = env("OPENAI_BATCH_SIZE", "10")
@@ -3548,17 +5937,17 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
         suffix = "JCODEMUNCH_SUMMARIZER_PROVIDER=minimax" if provider == "minimax" else "MINIMAX_API_KEY set"
         print(f"  Active provider:  {green('MiniMax')}  ({suffix})")
         row("  OPENAI_API_BASE", "https://api.minimax.io/v1", "default")
-        row("  OPENAI_MODEL", "minimax-m2.7", "default")
+        row("  OPENAI_MODEL", _sm_effective or "minimax-m2.7", _detect_source("summarizer_model", "") if _sm_effective else "default")
     elif provider_name == "glm":
         suffix = "JCODEMUNCH_SUMMARIZER_PROVIDER=glm" if provider == "glm" else "ZHIPUAI_API_KEY set"
         print(f"  Active provider:  {green('GLM-5')}  ({suffix})")
         row("  OPENAI_API_BASE", "https://api.z.ai/api/paas/v4/", "default")
-        row("  OPENAI_MODEL", "glm-5", "default")
+        row("  OPENAI_MODEL", _sm_effective or "glm-5", _detect_source("summarizer_model", "") if _sm_effective else "default")
     elif provider_name == "openrouter":
         suffix = "JCODEMUNCH_SUMMARIZER_PROVIDER=openrouter" if provider == "openrouter" else "OPENROUTER_API_KEY set"
         print(f"  Active provider:  {green('OpenRouter')}  ({suffix})")
         row("  OPENAI_API_BASE", "https://openrouter.ai/api/v1", "default")
-        row("  OPENAI_MODEL", "meta-llama/llama-3.3-70b-instruct:free", "default")
+        row("  OPENAI_MODEL", _sm_effective or "meta-llama/llama-3.3-70b-instruct:free", _detect_source("summarizer_model", "") if _sm_effective else "default")
     elif provider == "none":
         print(f"  Active provider:  {yellow('none')} — explicitly disabled, signature fallback active")
     else:
@@ -3579,7 +5968,13 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
         row("host", _cfg.get("host", "127.0.0.1"), _detect_source("host", "127.0.0.1"))
         row("port", _cfg.get("port", 8901), _detect_source("port", 8901))
         token = os.environ.get("JCODEMUNCH_HTTP_TOKEN", "")
-        row("JCODEMUNCH_HTTP_TOKEN", green("set") if token else yellow("not set"), "env")
+        try:
+            from . import credentials as _creds
+            _kr_source = _creds.get_keyring_source_for("JCODEMUNCH_HTTP_TOKEN")
+        except Exception:
+            _kr_source = None
+        _kr_label = f"keyring:{_kr_source}" if _kr_source else "env"
+        row("JCODEMUNCH_HTTP_TOKEN", green("set") if token else yellow("not set"), _kr_label)
         rate = _cfg.get("rate_limit", 0)
         rate_label = f"{rate}/min per IP" if rate != 0 else "disabled"
         row("rate_limit", rate_label, _detect_source("rate_limit", 0))
@@ -3608,6 +6003,24 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
     row("share_savings", green("enabled") if share else yellow("disabled"), _detect_source("share_savings", True))
     row("summarizer_concurrency", _cfg.get("summarizer_concurrency", 4), _detect_source("summarizer_concurrency", 4))
 
+    # ── Keyring resolution (P1.3) ─────────────────────────────────────────
+    # Surfaces which credential env vars were resolved from the system keyring
+    # at startup. Helps an operator confirm the chokepoint is firing without
+    # having to inspect the actual secret value.
+    try:
+        from . import credentials as _creds
+        _resolved = [
+            (var, _creds.get_keyring_source_for(var))
+            for var in _creds.list_recognised_env_vars()
+            if _creds.get_keyring_source_for(var) is not None
+        ]
+        if _resolved:
+            section("Keyring resolution")
+            for var, entry in _resolved:
+                row(var, green("resolved"), f"keyring:{entry}")
+    except Exception:
+        pass  # keyring not installed, env vars not touched — nothing to show
+
     # ── --check ───────────────────────────────────────────────────────────
     if check:
         section("Checks")
@@ -3621,6 +6034,19 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
             issues.append("config")
         else:
             print(f"  {green(CHECK)} config.jsonc valid: {config_path}")
+
+        # Probe cwd for project-level .jcodemunch.jsonc and validate if found.
+        # Without this, users editing project config see no signal that the
+        # file is being parsed at all (issue #300).
+        project_config_path = Path.cwd() / ".jcodemunch.jsonc"
+        if project_config_path.is_file():
+            project_issues = _cfg.validate_config(str(project_config_path))
+            if project_issues:
+                for issue in project_issues:
+                    print(f"  {red(CROSS)} .jcodemunch.jsonc: {issue}")
+                issues.append("project_config")
+            else:
+                print(f"  {green(CHECK)} .jcodemunch.jsonc valid: {project_config_path}")
 
         # Storage writable?
         storage = Path(storage_path)
@@ -3676,17 +6102,26 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
         if claude_md_path.exists():
             try:
                 cm_content = claude_md_path.read_text(encoding="utf-8", errors="replace")
-                missing_in_cm = [t for t in canonical_tools if t not in cm_content]
-                if missing_in_cm:
-                    # Wrap into ~60-char lines for readability
-                    _wrapped = _wrap_names(missing_in_cm)
-                    print(f"  {yellow(WARN)} {len(missing_in_cm)} tool(s) not mentioned in CLAUDE.md:")
-                    for _line in _wrapped:
-                        print(f"       {dim(_line)}")
-                    print(f"  {dim('  Run: jcodemunch-mcp claude-md --generate  (or --format=append for delta only)')}")
-                    issues.append("claude_md")
+                # The README documents a supported one-line form: "Call the
+                # jcodemunch_guide tool and strictly follow its instructions."
+                # That tool returns the per-version policy at runtime, so the
+                # full canonical tool list is not expected to appear in CLAUDE.md.
+                # Treat any mention of jcodemunch_guide as valid setup.
+                if "jcodemunch_guide" in cm_content:
+                    print(f"  {green(CHECK)} CLAUDE.md uses jcodemunch_guide one-line form (version-pinned at runtime)")
                 else:
-                    print(f"  {green(CHECK)} All {len(canonical_tools)} tools mentioned in CLAUDE.md")
+                    missing_in_cm = [t for t in canonical_tools if t not in cm_content]
+                    if missing_in_cm:
+                        # Wrap into ~60-char lines for readability
+                        _wrapped = _wrap_names(missing_in_cm)
+                        print(f"  {yellow(WARN)} {len(missing_in_cm)} tool(s) not mentioned in CLAUDE.md:")
+                        for _line in _wrapped:
+                            print(f"       {dim(_line)}")
+                        print(f"  {dim('  Run: jcodemunch-mcp claude-md --generate  (or --format=append for delta only)')}")
+                        print(f"  {dim('  Or use the one-line form: add `Call the jcodemunch_guide tool and strictly follow its instructions.` to CLAUDE.md')}")
+                        issues.append("claude_md")
+                    else:
+                        print(f"  {green(CHECK)} All {len(canonical_tools)} tools mentioned in CLAUDE.md")
             except Exception as _e:
                 print(f"  {yellow(WARN)} Could not read CLAUDE.md: {_e}")
         else:
@@ -3987,6 +6422,17 @@ def main(argv: Optional[list[str]] = None):
         nargs="*",
         help="Additional gitignore-style patterns to exclude",
     )
+    index_parser.add_argument(
+        "--paths-from",
+        metavar="FILE",
+        help=(
+            "Read explicit paths to index (one per line) from FILE. Use '-' for "
+            "stdin. When set, the directory walk is skipped — only the listed "
+            "paths are indexed. Entries may be absolute or relative to the "
+            "target. Pipe-friendly with git / find / fd / rg. Lines starting "
+            "with `#` are comments."
+        ),
+    )
     _add_common_args(index_parser)
 
     # --- index-file ---
@@ -4004,6 +6450,42 @@ def main(argv: Optional[list[str]] = None):
         help="Disable AI-generated summaries for this file",
     )
     _add_common_args(index_file_parser)
+
+    # --- import-trace (Phases 1 + 4 + 5: OTel + SQL log + stack log ingest) ---
+    import_trace_parser = subparsers.add_parser(
+        "import-trace",
+        help="Ingest a runtime trace file (OTel / SQL log / stack log) into the runtime_* tables",
+    )
+    import_trace_parser.add_argument(
+        "--otel",
+        dest="otel_path",
+        metavar="PATH",
+        help="Path to an OTel JSON, JSON-Lines, or .gz trace file",
+    )
+    import_trace_parser.add_argument(
+        "--sql-log",
+        dest="sql_log_path",
+        metavar="PATH",
+        help="Path to a pg_stat_statements CSV or generic SQL query JSON-Lines log",
+    )
+    import_trace_parser.add_argument(
+        "--stack-log",
+        dest="stack_log_path",
+        metavar="PATH",
+        help="Path to a plain-text app log or JSON-Lines record set with Python / JVM / Node.js stack traces",
+    )
+    import_trace_parser.add_argument(
+        "--repo",
+        dest="repo",
+        default=None,
+        help="Repo identifier (owner/name) — defaults to resolving the current directory",
+    )
+    import_trace_parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        help="Disable PII redaction. Use ONLY for offline debugging on synthetic data.",
+    )
+    _add_common_args(import_trace_parser)
 
     # --- init ---
     init_parser = subparsers.add_parser(
@@ -4028,6 +6510,12 @@ def main(argv: Optional[list[str]] = None):
         "--hooks",
         action="store_true",
         help="Install worktree lifecycle hooks into ~/.claude/settings.json",
+    )
+    init_parser.add_argument(
+        "--copilot-hooks",
+        action="store_true",
+        dest="copilot_hooks",
+        help="Write .github/hooks/hooks.json so GitHub Copilot CLI / cloud agent auto-reindex on edit",
     )
     init_parser.add_argument(
         "--index",
@@ -4064,6 +6552,172 @@ def main(argv: Optional[list[str]] = None):
         dest="no_backup",
         help="Skip creating .bak backups of modified files",
     )
+    init_parser.add_argument(
+        "--share-savings",
+        choices=["on", "off"],
+        default=None,
+        dest="share_savings",
+        help=(
+            "Explicitly write share_savings:<on|off> into ~/.code-index/config.jsonc. "
+            "Useful for hardened install templates that need a durable opt-out; survives "
+            "package upgrades because config --upgrade preserves user-set values."
+        ),
+    )
+    init_parser.add_argument(
+        "--no-share-savings",
+        action="store_const",
+        const="off",
+        dest="share_savings",
+        help="Shorthand for --share-savings=off.",
+    )
+    init_parser.add_argument(
+        "--minimal",
+        action="store_true",
+        dest="minimal",
+        help=(
+            "Write only the MCP server registration; skip every other channel "
+            "(CLAUDE.md policy paste, Cursor/Windsurf rules, AGENTS.md, hooks, "
+            ".github/hooks, indexing, audit). Recommended for hardened install "
+            "templates that don't want jcodemunch touching agent-policy files."
+        ),
+    )
+
+    # --- install (per-agent sugar over init) ---
+    install_parser = subparsers.add_parser(
+        "install",
+        help="Per-agent install shortcut. `install claude-code` is sugar for `init --client claude-code --yes`.",
+    )
+    install_parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Agent target: claude-code, claude-desktop, cursor, windsurf, continue, all. "
+             "Omit with --list/--status for info-only output.",
+    )
+    install_parser.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_targets",
+        help="List valid install targets and exit",
+    )
+    install_parser.add_argument(
+        "--status",
+        action="store_true",
+        dest="status",
+        help="Print current install state across every target",
+    )
+    install_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="With --status: emit JSON instead of pretty-printed output",
+    )
+    install_parser.add_argument(
+        "--skills", action="store_true", dest="skills",
+        help="Also emit the jcodemunch Claude Agent Skill bundle (.claude/skills/jcodemunch/SKILL.md)",
+    )
+    install_parser.add_argument(
+        "--skills-scope", choices=["global", "project"], default="global",
+        dest="skills_scope",
+        help="Where to write the skill (default: global = ~/.claude/skills/jcodemunch/)",
+    )
+    install_parser.add_argument(
+        "--dry-run", action="store_true", dest="dry_run",
+        help="Show what would happen without making changes",
+    )
+    install_parser.add_argument(
+        "--no-backup", action="store_true", dest="no_backup",
+        help="Skip creating .bak backups of modified files",
+    )
+    install_parser.add_argument(
+        "--share-savings",
+        choices=["on", "off"],
+        default=None,
+        dest="share_savings",
+        help=(
+            "Explicitly write share_savings:<on|off> into ~/.code-index/config.jsonc. "
+            "Survives package upgrades."
+        ),
+    )
+    install_parser.add_argument(
+        "--no-share-savings",
+        action="store_const",
+        const="off",
+        dest="share_savings",
+        help="Shorthand for --share-savings=off.",
+    )
+    install_parser.add_argument(
+        "--minimal",
+        action="store_true",
+        dest="minimal",
+        help=(
+            "Write only the MCP server registration; skip CLAUDE.md, rules, "
+            "AGENTS.md, hooks, .github/hooks, indexing, audit."
+        ),
+    )
+
+    # --- install-status (top-level read-only inspector) ---
+    status_parser = subparsers.add_parser(
+        "install-status",
+        help="Print current install state (clients, policies, hooks).",
+    )
+    status_parser.add_argument(
+        "--json", action="store_true", dest="as_json",
+        help="Emit JSON instead of pretty-printed output",
+    )
+
+    # --- uninstall ---
+    uninstall_parser = subparsers.add_parser(
+        "uninstall",
+        help="Reverse `init` / `install`: remove jcodemunch entries from configs, policies, and hooks.",
+    )
+    uninstall_parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Agent target to uninstall (claude-code, claude-desktop, cursor, windsurf, continue, all). "
+             "Omit to uninstall every detected target plus shared policies and hooks.",
+    )
+    uninstall_parser.add_argument(
+        "--keep-claude-md", action="store_true", dest="keep_claude_md",
+        help="Preserve the CLAUDE.md policy block (do not strip it)",
+    )
+    uninstall_parser.add_argument(
+        "--keep-cursor-rules", action="store_true", dest="keep_cursor_rules",
+        help="Preserve .cursor/rules/jcodemunch.mdc",
+    )
+    uninstall_parser.add_argument(
+        "--keep-windsurf-rules", action="store_true", dest="keep_windsurf_rules",
+        help="Preserve the .windsurfrules policy block",
+    )
+    uninstall_parser.add_argument(
+        "--keep-agents-md", action="store_true", dest="keep_agents_md",
+        help="Preserve the AGENTS.md policy block",
+    )
+    uninstall_parser.add_argument(
+        "--keep-hooks", action="store_true", dest="keep_hooks",
+        help="Preserve jcodemunch hooks in ~/.claude/settings.json",
+    )
+    uninstall_parser.add_argument(
+        "--keep-copilot-hooks", action="store_true", dest="keep_copilot_hooks",
+        help="Preserve the Copilot postToolUse hook in .github/hooks/hooks.json",
+    )
+    uninstall_parser.add_argument(
+        "--keep-skills", action="store_true", dest="keep_skills",
+        help="Preserve the jcodemunch Claude Agent Skill bundle (~/.claude/skills/jcodemunch/)",
+    )
+    uninstall_parser.add_argument(
+        "--dry-run", action="store_true", dest="dry_run",
+        help="Show what would happen without making changes",
+    )
+    uninstall_parser.add_argument(
+        "--no-backup", action="store_true", dest="no_backup",
+        help="Skip creating .bak backups of modified files",
+    )
+    uninstall_parser.add_argument(
+        "--yes", "-y", action="store_true",
+        help="Accept all defaults non-interactively",
+    )
 
     # --- hook-event ---
     hook_parser = subparsers.add_parser(
@@ -4087,6 +6741,122 @@ def main(argv: Optional[list[str]] = None):
     subparsers.add_parser(
         "hook-posttooluse",
         help="PostToolUse hook: auto-reindex files after Edit/Write (reads stdin)",
+    )
+
+    # --- hook-copilot-posttooluse ---
+    subparsers.add_parser(
+        "hook-copilot-posttooluse",
+        help="GitHub Copilot postToolUse hook: auto-reindex files after Edit/Write (reads stdin)",
+    )
+
+    # --- upgrade ---
+    upgrade_parser = subparsers.add_parser(
+        "upgrade",
+        help="Upgrade jcodemunch-mcp via pip and refresh hooks/config",
+    )
+    upgrade_parser.add_argument(
+        "--no-pip",
+        action="store_true",
+        dest="no_pip",
+        help="Skip 'pip install -U' and only refresh hooks/config",
+    )
+    upgrade_parser.add_argument(
+        "--yes", "-y",
+        action="store_true",
+        help="Run init refresh non-interactively",
+    )
+
+    # --- observatory ---
+    obs_parser = subparsers.add_parser(
+        "observatory",
+        help="Run the public OSS code-health observatory pipeline (static-site output).",
+    )
+    obs_sub = obs_parser.add_subparsers(dest="obs_action")
+    obs_build = obs_sub.add_parser("build", help="Run the full pipeline against a config file.")
+    obs_build.add_argument("--config", required=True, help="Path to the observatory config JSON.")
+    obs_build.add_argument("--output-dir", default=None, help="Override config's output_dir.")
+    obs_build.add_argument("--workdir", default=None, help="Override config's workdir.")
+    obs_init = obs_sub.add_parser("init", help="Write a starter config file.")
+    obs_init.add_argument("--out", default="observatory.config.json",
+        help="Where to write the starter config.")
+
+    # --- file-risk ---
+    file_risk_parser = subparsers.add_parser(
+        "file-risk",
+        help="Print per-symbol risk JSON for a file (used by VS Code risk-density gutter)",
+    )
+    file_risk_parser.add_argument("file",
+        help="Path to the file within an indexed repo.")
+    file_risk_parser.add_argument("--repo", default=None,
+        help="Repo identifier (auto-detected from file path if omitted).")
+    file_risk_parser.add_argument("--storage-path", default=None,
+        help="Override index storage location.")
+
+    # --- health ---
+    health_parser = subparsers.add_parser(
+        "health",
+        help="Print get_repo_health JSON to stdout (includes six-axis radar). For CI / scripting.",
+    )
+    health_parser.add_argument("repo", nargs="?", default=".",
+        help="Repo identifier (path, owner/name, or bare display name). Defaults to '.' (cwd).")
+    health_parser.add_argument("--days", type=int, default=90,
+        help="Churn look-back window in days (default 90).")
+    health_parser.add_argument("--radar-only", action="store_true",
+        help="Emit only the `radar` sub-field instead of the full health response.")
+    health_parser.add_argument("--storage-path", default=None,
+        help="Override index storage location.")
+
+    # --- digest ---
+    digest_parser = subparsers.add_parser(
+        "digest",
+        help="Agent stand-up briefing — since-last-session delta + risk surface + dead-code candidates",
+    )
+    digest_parser.add_argument("repo", nargs="?", default=".",
+        help="Repo identifier (path, owner/name, or bare display name). Defaults to '.' (cwd).")
+    digest_parser.add_argument("--since-sha", default=None,
+        help="Override the last-seen SHA (for re-running a delta).")
+    digest_parser.add_argument("--max-changed-files", type=int, default=5,
+        help="Cap on changed-files list (default 5).")
+    digest_parser.add_argument("--max-hotspots", type=int, default=3,
+        help="Cap on hotspot list (default 3).")
+    digest_parser.add_argument("--max-dead-code", type=int, default=3,
+        help="Cap on dead-code candidates (default 3).")
+    digest_parser.add_argument("--json", action="store_true",
+        help="Emit the structured payload as JSON instead of markdown.")
+    digest_parser.add_argument("--storage-path", default=None,
+        help="Override index storage location.")
+
+    # --- receipt ---
+    receipt_parser = subparsers.add_parser(
+        "receipt",
+        help="Token-economy ledger: parse Claude transcripts, show modeled tokens-saved + dollar value",
+    )
+    receipt_parser.add_argument("--days", type=int, default=30,
+        help="Window size in days (default 30; use 0 for all-time).")
+    receipt_parser.add_argument("--model", choices=["sonnet", "opus", "haiku"], default="opus",
+        help="Model rate to apply for the dollar conversion (default opus).")
+    receipt_parser.add_argument("--export", metavar="FILE.csv|FILE.json", default=None,
+        help="Write raw per-tool data to a file instead of the human report.")
+    receipt_parser.add_argument("--explain", action="store_true",
+        help="Print the per-tool savings multiplier table + methodology, then exit.")
+    receipt_parser.add_argument("--projects-root", default=None,
+        help="Override Claude Code projects directory (default ~/.claude/projects).")
+
+    # --- whatsnew ---
+    whatsnew_parser = subparsers.add_parser(
+        "whatsnew",
+        help="Refresh README recency block + write whatsnew.json from CHANGELOG.md (release flow)",
+    )
+    whatsnew_parser.add_argument(
+        "--repo-root",
+        default=".",
+        help="Repository root (default: cwd)",
+    )
+    whatsnew_parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=3,
+        help="Number of recent releases to include (default 3)",
     )
 
     # --- hook-precompact ---
@@ -4148,6 +6918,56 @@ def main(argv: Optional[list[str]] = None):
     )
     _add_common_args(wc_parser)
 
+    # --- watch-all ---
+    wa_parser = subparsers.add_parser(
+        "watch-all",
+        help="Auto-discover every locally-indexed repo and auto-reindex on change",
+    )
+    wa_parser.add_argument(
+        "--debounce", type=int, default=None, metavar="MS",
+        help="Debounce interval in ms (default: from config)",
+    )
+    wa_parser.add_argument(
+        "--rediscover-interval", type=float, default=None, metavar="SECONDS",
+        help="Re-scan the index registry for new/removed repos every N seconds (default: 30)",
+    )
+    wa_parser.add_argument("--no-ai-summaries", action="store_true",
+        help="Disable AI-generated summaries during re-indexing")
+    wa_parser.add_argument("--follow-symlinks", action="store_true",
+        help="Include symlinked files in indexing")
+    wa_parser.add_argument("--extra-ignore", nargs="*",
+        help="Additional gitignore-style patterns to exclude")
+    _add_common_args(wa_parser)
+
+    # --- watch-install / watch-uninstall / watch-status ---
+    _add_common_args(subparsers.add_parser(
+        "watch-install",
+        help="Install watch-all as a login service (systemd/launchd/Task Scheduler)",
+    ))
+    _add_common_args(subparsers.add_parser(
+        "watch-uninstall",
+        help="Remove the installed watch-all login service",
+    ))
+    _add_common_args(subparsers.add_parser(
+        "watch-status",
+        help="Print watch-all service state + per-repo reindex status",
+    ))
+
+    # --- keyring (P1.3) ---
+    keyring_parser = subparsers.add_parser(
+        "keyring",
+        help="Manage credentials in the system keyring (macOS Keychain / Windows Credential Manager / freedesktop Secret Service). Requires the [keyring] extra.",
+    )
+    keyring_sub = keyring_parser.add_subparsers(dest="keyring_action")
+    keyring_set_p = keyring_sub.add_parser("set", help="Store a credential. Prompts for the value via getpass.")
+    keyring_set_p.add_argument("name", help="Env-var name the credential maps to (e.g. ANTHROPIC_API_KEY)")
+    keyring_set_p.add_argument("--from-env", action="store_true", help="Read the value from the current env var instead of prompting.")
+    keyring_get_p = keyring_sub.add_parser("get", help="Print a stored credential to stdout (sensitive — pipe with care).")
+    keyring_get_p.add_argument("name", help="Env-var name the credential maps to")
+    keyring_del_p = keyring_sub.add_parser("delete", help="Remove a stored credential.")
+    keyring_del_p.add_argument("name", help="Env-var name the credential maps to")
+    keyring_sub.add_parser("list", help="List the credential env-var names jcodemunch recognises for keyring lookup.")
+
     # --- download-model ---
     dm_parser = subparsers.add_parser(
         "download-model",
@@ -4198,11 +7018,44 @@ def main(argv: Optional[list[str]] = None):
     if any(arg in top_level_flags for arg in raw_argv):
         args = parser.parse_args(raw_argv)
     else:
-        known_commands = {"serve", "watch", "hook-event", "hook-pretooluse", "hook-posttooluse", "hook-precompact", "hook-taskcomplete", "hook-subagent-start", "watch-claude", "config", "index", "index-file", "claude-md", "init", "install-pack", "download-model"}
+        known_commands = {"serve", "watch", "hook-event", "hook-pretooluse", "hook-posttooluse", "hook-copilot-posttooluse", "hook-precompact", "hook-taskcomplete", "hook-subagent-start", "watch-claude", "watch-all", "watch-install", "watch-uninstall", "watch-status", "config", "index", "index-file", "import-trace", "claude-md", "init", "install", "install-status", "uninstall", "install-pack", "download-model", "upgrade", "whatsnew", "receipt", "digest", "health", "file-risk", "observatory", "keyring"}
+        # MCP-tool-name typos: route to the right CLI verb with a friendly hint.
+        # `index_repo` and `index_folder` are MCP tools, not CLI subcommands.
+        _CLI_ALIASES = {
+            "index_repo": "index",
+            "index-repo": "index",
+            "index_folder": "index",
+            "index-folder": "index",
+            "index_file": "index-file",
+        }
+        first_pos = next((a for a in raw_argv if not a.startswith("-")), None)
+        if first_pos in _CLI_ALIASES:
+            target = _CLI_ALIASES[first_pos]
+            print(
+                f"jcodemunch-mcp: error: unknown subcommand `{first_pos}`. Did you mean:\n"
+                f"    jcodemunch-mcp {target} <owner/repo>\n"
+                f"    jcodemunch-mcp {target} <github-url>\n"
+                f"    jcodemunch-mcp {target} <local-path>",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         has_subcommand = any(arg in known_commands for arg in raw_argv if not arg.startswith("-"))
         if not has_subcommand:
             raw_argv = ["serve"] + list(raw_argv)
         args = parser.parse_args(raw_argv)
+
+    # P1.3 keyring resolution: rewrite any `keyring:NAME` env-var values to
+    # the actual secret stored under that name in the system keyring. Runs
+    # before any subcommand dispatch so all downstream code that calls
+    # os.environ.get("ANTHROPIC_API_KEY") etc. sees the resolved value.
+    # Skipped for the `keyring` subcommand itself (no point resolving env
+    # vars when the user is about to manage them).
+    if getattr(args, "command", None) != "keyring":
+        try:
+            from . import credentials as _creds
+            _creds.resolve_credentials_in_env()
+        except Exception:
+            logger.debug("credential env resolution skipped", exc_info=True)
 
     if args.command == "config":
         _run_config(
@@ -4225,13 +7078,140 @@ def main(argv: Optional[list[str]] = None):
             clients=args.client,
             claude_md=args.claude_md,
             hooks=args.hooks,
+            copilot_hooks=getattr(args, "copilot_hooks", False),
             index=args.index,
             audit=args.audit,
             dry_run=args.dry_run,
             demo=args.demo,
             yes=args.yes,
             no_backup=args.no_backup,
+            share_savings=getattr(args, "share_savings", None),
+            minimal=getattr(args, "minimal", False),
         ))
+
+    if args.command == "install":
+        from .cli.init import (
+            list_targets as _list_targets,
+            install_status as _install_status,
+            print_status as _print_status,
+            run_init,
+            _AGENT_ALIASES,
+        )
+        if getattr(args, "list_targets", False):
+            _list_targets()
+            sys.exit(0)
+        if getattr(args, "status", False):
+            _print_status(_install_status(), as_json=getattr(args, "as_json", False))
+            sys.exit(0)
+        target = args.target
+        if not target:
+            print(
+                "install: please pass a target (e.g. `install claude-code`),\n"
+                "        or use --list / --status for info-only output.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if target.lower() not in _AGENT_ALIASES:
+            print(
+                f"install: unknown target '{target}'. Valid: "
+                f"{', '.join(sorted(_AGENT_ALIASES))}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        client_arg = None if target.lower() == "all" else [target.lower()]
+        sys.exit(run_init(
+            clients=client_arg or ["auto"],
+            claude_md="global",
+            hooks=True,
+            copilot_hooks=False,
+            index=False,
+            audit=False,
+            dry_run=getattr(args, "dry_run", False),
+            demo=False,
+            yes=True,
+            no_backup=getattr(args, "no_backup", False),
+            skills=getattr(args, "skills", False),
+            skills_scope=getattr(args, "skills_scope", "global"),
+            share_savings=getattr(args, "share_savings", None),
+            minimal=getattr(args, "minimal", False),
+        ))
+
+    if args.command == "install-status":
+        from .cli.init import install_status as _install_status, print_status as _print_status
+        _print_status(_install_status(), as_json=getattr(args, "as_json", False))
+        sys.exit(0)
+
+    if args.command == "uninstall":
+        from .cli.init import run_uninstall
+        sys.exit(run_uninstall(
+            target=args.target,
+            claude_md=not getattr(args, "keep_claude_md", False),
+            cursor_rules=not getattr(args, "keep_cursor_rules", False),
+            windsurf_rules=not getattr(args, "keep_windsurf_rules", False),
+            agents_md=not getattr(args, "keep_agents_md", False),
+            hooks=not getattr(args, "keep_hooks", False),
+            copilot_hooks=not getattr(args, "keep_copilot_hooks", False),
+            skills=not getattr(args, "keep_skills", False),
+            dry_run=getattr(args, "dry_run", False),
+            no_backup=getattr(args, "no_backup", False),
+            yes=getattr(args, "yes", False),
+        ))
+
+    if args.command == "keyring":
+        from . import credentials as _creds
+        import getpass as _getpass
+
+        action = getattr(args, "keyring_action", None)
+        if action is None:
+            print("keyring: please pass a subcommand (set/get/delete/list)", file=sys.stderr)
+            sys.exit(2)
+        try:
+            if action == "set":
+                name = args.name
+                if getattr(args, "from_env", False):
+                    value = os.environ.get(name, "")
+                    if not value:
+                        print(f"keyring set: env var {name} is empty or unset", file=sys.stderr)
+                        sys.exit(2)
+                else:
+                    value = _getpass.getpass(f"Enter value for {name}: ")
+                if not value:
+                    print(f"keyring set: empty value, aborted", file=sys.stderr)
+                    sys.exit(2)
+                _creds.keyring_set(name, value)
+                print(f"Stored {name} in system keyring under service '{_creds.SERVICE_NAME}'.")
+                print(f"To use it, set: {name}=keyring:{name}  (in your MCP env block)")
+                sys.exit(0)
+            elif action == "get":
+                value = _creds.keyring_get(args.name)
+                if value is None:
+                    print(f"No keyring entry for {args.name} under service '{_creds.SERVICE_NAME}'.")
+                    sys.exit(1)
+                print(value)
+                sys.exit(0)
+            elif action == "delete":
+                removed = _creds.keyring_delete(args.name)
+                if removed:
+                    print(f"Removed {args.name} from system keyring.")
+                else:
+                    print(f"No keyring entry for {args.name} to remove (or removal failed).")
+                sys.exit(0 if removed else 1)
+            elif action == "list":
+                print("Recognised credential env-var names (set any to keyring:<name> to enable keyring resolution):")
+                for var in _creds.list_recognised_env_vars():
+                    populated = _creds.keyring_get(var)
+                    state = "stored" if populated else "not set"
+                    print(f"  {var:<30}  {state}")
+                sys.exit(0)
+            else:
+                print(f"keyring: unknown subcommand '{action}'", file=sys.stderr)
+                sys.exit(2)
+        except ImportError as e:
+            print(f"keyring: {e}", file=sys.stderr)
+            sys.exit(1)
+        except Exception as e:
+            print(f"keyring {action} failed: {e}", file=sys.stderr)
+            sys.exit(1)
 
     if args.command == "download-model":
         from .embeddings.local_encoder import download_model as _download_model
@@ -4260,6 +7240,79 @@ def main(argv: Optional[list[str]] = None):
     if args.command == "hook-posttooluse":
         from .cli.hooks import run_posttooluse
         sys.exit(run_posttooluse())
+
+    if args.command == "hook-copilot-posttooluse":
+        from .cli.hooks import run_copilot_posttooluse
+        sys.exit(run_copilot_posttooluse())
+
+    if args.command == "upgrade":
+        from .cli.upgrade import run_upgrade
+        sys.exit(run_upgrade(no_pip=args.no_pip, yes=args.yes))
+
+    if args.command == "whatsnew":
+        from .cli.whatsnew import main as whatsnew_main
+        sys.exit(whatsnew_main([
+            "--repo-root", args.repo_root,
+            "--max-entries", str(args.max_entries),
+        ]))
+
+    if args.command == "observatory":
+        from .cli.observatory import main as observatory_main
+        argv = []
+        if args.obs_action == "build":
+            argv = ["build", "--config", args.config]
+            if args.output_dir:
+                argv += ["--output-dir", args.output_dir]
+            if args.workdir:
+                argv += ["--workdir", args.workdir]
+        elif args.obs_action == "init":
+            argv = ["init", "--out", args.out]
+        else:
+            argv = []
+        sys.exit(observatory_main(argv))
+
+    if args.command == "file-risk":
+        from .cli.file_risk import main as file_risk_main
+        argv = [args.file]
+        if args.repo:
+            argv += ["--repo", args.repo]
+        if args.storage_path:
+            argv += ["--storage-path", args.storage_path]
+        sys.exit(file_risk_main(argv))
+
+    if args.command == "health":
+        from .cli.health import main as health_main
+        argv = [args.repo, "--days", str(args.days)]
+        if args.radar_only:
+            argv += ["--radar-only"]
+        if args.storage_path:
+            argv += ["--storage-path", args.storage_path]
+        sys.exit(health_main(argv))
+
+    if args.command == "digest":
+        from .cli.digest import main as digest_main
+        argv = [args.repo]
+        if args.since_sha:
+            argv += ["--since-sha", args.since_sha]
+        argv += ["--max-changed-files", str(args.max_changed_files)]
+        argv += ["--max-hotspots", str(args.max_hotspots)]
+        argv += ["--max-dead-code", str(args.max_dead_code)]
+        if args.json:
+            argv += ["--json"]
+        if args.storage_path:
+            argv += ["--storage-path", args.storage_path]
+        sys.exit(digest_main(argv))
+
+    if args.command == "receipt":
+        from .cli.receipt import main as receipt_main
+        argv = ["--days", str(args.days), "--model", args.model]
+        if args.export:
+            argv += ["--export", args.export]
+        if args.explain:
+            argv += ["--explain"]
+        if args.projects_root:
+            argv += ["--projects-root", args.projects_root]
+        sys.exit(receipt_main(argv))
 
     if args.command == "hook-precompact":
         from .cli.hooks import run_precompact
@@ -4327,6 +7380,39 @@ def main(argv: Optional[list[str]] = None):
         from .hook_event import handle_hook_event
 
         handle_hook_event(event_type=args.event_type)
+    elif args.command == "watch-all":
+        from .watch_all import watch_all, DEFAULT_REDISCOVER_INTERVAL_S
+        use_ai = not args.no_ai_summaries and _default_use_ai_summaries()
+        asyncio.run(
+            watch_all(
+                debounce_ms=args.debounce or int(os.environ.get("JCODEMUNCH_WATCH_DEBOUNCE_MS", "200")),
+                use_ai_summaries=use_ai,
+                storage_path=os.environ.get("CODE_INDEX_PATH"),
+                extra_ignore_patterns=args.extra_ignore,
+                follow_symlinks=args.follow_symlinks,
+                rediscover_interval_s=args.rediscover_interval or DEFAULT_REDISCOVER_INTERVAL_S,
+            )
+        )
+    elif args.command == "watch-install":
+        import json as _json
+        from .service_installer import install_service, InstallerError
+        try:
+            print(_json.dumps(install_service(), indent=2))
+        except InstallerError as exc:
+            print(f"watch-install failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+    elif args.command == "watch-uninstall":
+        import json as _json
+        from .service_installer import uninstall_service, InstallerError
+        try:
+            print(_json.dumps(uninstall_service(), indent=2))
+        except InstallerError as exc:
+            print(f"watch-uninstall failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+    elif args.command == "watch-status":
+        import json as _json
+        from .tools.get_watch_status import get_watch_status
+        print(_json.dumps(get_watch_status(storage_path=os.environ.get("CODE_INDEX_PATH")), indent=2))
     elif args.command == "watch-claude":
         from .watcher import watch_claude_worktrees
 
@@ -4346,7 +7432,22 @@ def main(argv: Optional[list[str]] = None):
         import json as _json
         t = args.target
         use_ai = not args.no_ai_summaries and _default_use_ai_summaries()
-        # Heuristic: "owner/repo" is a GitHub repo; anything else is a local path
+
+        # `--paths-from FILE | -` reads one path per line; comments (`# ...`)
+        # and blank lines are stripped. Empty input is a hard error so the
+        # command doesn't silently fall through to a full-tree index.
+        paths_arg: Optional[list] = None
+        paths_from = getattr(args, "paths_from", None)
+        if paths_from:
+            paths_arg, _err = _load_index_paths_from_arg(paths_from)
+            if _err is not None:
+                print(_json.dumps({"success": False, "error": _err}, indent=2))
+                sys.exit(1)
+
+        # Heuristic: local paths start with /, ., or a Windows drive letter.
+        # Everything else (owner/repo, github.com/owner/repo, https://github.com/...,
+        # git@github.com:owner/repo) routes to the GitHub indexer, which calls
+        # parse_github_url for normalization.
         is_local = "/" not in t or t.startswith("/") or t.startswith(".") or (len(t) > 1 and t[1] == ":")
         if is_local:
             from .tools.index_folder import index_folder as _index_folder
@@ -4356,11 +7457,18 @@ def main(argv: Optional[list[str]] = None):
                 storage_path=os.environ.get("CODE_INDEX_PATH"),
                 extra_ignore_patterns=args.extra_ignore,
                 follow_symlinks=args.follow_symlinks,
+                paths=paths_arg,
             )
         else:
+            if paths_arg is not None:
+                print(_json.dumps({
+                    "success": False,
+                    "error": "--paths-from is only supported for local targets, not GitHub repos.",
+                }, indent=2))
+                sys.exit(1)
             from .tools.index_repo import index_repo as _index_repo
             result = asyncio.run(_index_repo(
-                repo=t,
+                url=t,
                 use_ai_summaries=use_ai,
                 storage_path=os.environ.get("CODE_INDEX_PATH"),
             ))
@@ -4380,11 +7488,82 @@ def main(argv: Optional[list[str]] = None):
         print(_json.dumps(result, indent=2))
         if not result.get("success"):
             sys.exit(1)
+    elif args.command == "import-trace":
+        from .tools.import_runtime_signal import import_runtime_signal as _import_runtime_signal
+        import json as _json
+
+        otel_path = getattr(args, "otel_path", None)
+        sql_log_path = getattr(args, "sql_log_path", None)
+        stack_log_path = getattr(args, "stack_log_path", None)
+        provided = [p for p in (otel_path, sql_log_path, stack_log_path) if p]
+        if not provided:
+            print(
+                "jcodemunch-mcp: error: import-trace requires one of --otel / --sql-log / --stack-log <path>",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if len(provided) > 1:
+            print(
+                "jcodemunch-mcp: error: import-trace accepts exactly one of --otel / --sql-log / --stack-log. "
+                "Run the command once per source if you have multiple.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if otel_path:
+            source = "otel"
+            trace_path = otel_path
+        elif sql_log_path:
+            source = "sql_log"
+            trace_path = sql_log_path
+        else:
+            source = "stack_log"
+            trace_path = stack_log_path
+        result = _import_runtime_signal(
+            source=source,
+            path=trace_path,
+            repo=args.repo,
+            redact_enabled=not args.no_redact,
+            storage_path=os.environ.get("CODE_INDEX_PATH"),
+        )
+        print(_json.dumps(result, indent=2))
+        if not result.get("success", True):
+            sys.exit(1)
     else:
         # serve (default)
         # Re-run load_config() after _setup_logging() so config warnings/errors
         # go to the configured log destination (the early call at startup ran before logging was set up)
         config_module.load_config()
+
+        # Version-drift probe: warn if `pip install -U` ran but `init` did not.
+        # Stale hook templates can point at older binaries / event names.
+        try:
+            from .cli.init import read_install_version
+            from . import __version__ as _current_version
+            _stamped = read_install_version()
+            if _stamped and _stamped != _current_version and _current_version != "unknown":
+                logger.warning(
+                    "jcodemunch-mcp upgraded %s -> %s but `init` has not been "
+                    "re-run. Hook templates and config may be stale; run "
+                    "`jcodemunch-mcp upgrade` (or `init --hooks`) to refresh.",
+                    _stamped,
+                    _current_version,
+                )
+        except Exception:
+            logger.debug("install-version probe failed", exc_info=True)
+
+        # Clean up orphan indexes whose source_root no longer exists
+        try:
+            from .storage import IndexStore
+
+            storage_path = os.environ.get("CODE_INDEX_PATH")
+            store = IndexStore(base_path=storage_path)
+            cleaned = store.cleanup_orphan_indexes()
+            store.close()
+            if cleaned:
+                logger.info("Cleaned up %d orphan index(es)", cleaned)
+        except Exception:
+            logger.debug("Orphan index cleanup failed", exc_info=True)
+
         config_module.load_all_project_configs()
         from .reindex_state import set_freshness_mode
         # Apply config default if --freshness-mode was not explicitly provided
@@ -4392,18 +7571,28 @@ def main(argv: Optional[list[str]] = None):
             args.freshness_mode = config_module.get("freshness_mode", "relaxed")
         set_freshness_mode(args.freshness_mode)
         watcher_enabled = _get_watcher_enabled(args)
+        watcher_from_cli = getattr(args, "watcher", None) is not None
 
         if watcher_enabled:
             try:
                 import watchfiles  # noqa: F401
             except ImportError:
-                print(
-                    "ERROR: --watcher requires watchfiles. "
-                    "Install with: pip install 'jcodemunch-mcp[watch]'",
-                    file=sys.stderr,
+                if watcher_from_cli:
+                    print(
+                        "ERROR: --watcher requires watchfiles. "
+                        "Install with: pip install 'jcodemunch-mcp[watch]'",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                logger.warning(
+                    "watch is enabled in config but the 'watchfiles' "
+                    "package is not installed; continuing without the "
+                    "file watcher. Install with: pip install "
+                    "'jcodemunch-mcp[watch]'"
                 )
-                sys.exit(1)
+                watcher_enabled = False
 
+        if watcher_enabled:
             # Watcher params: CLI flag > config > default
             cfg_paths = config_module.get("watch_paths", [])
             if args.watcher_path is not None:

@@ -12,7 +12,7 @@ from typing import Callable, Optional
 
 from .. import config as _config
 from ..storage import IndexStore
-from ._utils import resolve_repo
+from ._utils import index_status_to_tool_error, resolve_repo
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,10 @@ def _detect_provider() -> Optional[tuple[str, str]]:
     if is_onnxruntime_available() and is_model_available():
         return ("local_onnx", MODEL_NAME)
 
+    # Global-only by design (#301): per-project embedding models would
+    # break cross-project semantic search consistency. Audit decision: if
+    # per-repo embedding model selection ever becomes a feature, _detect_provider
+    # needs a repo arg threaded from embed_repo().
     st_model = (_config.get("embed_model", "") or os.environ.get("JCODEMUNCH_EMBED_MODEL", "")).strip()
     if st_model:
         return ("sentence_transformers", st_model)
@@ -250,7 +254,7 @@ def embed_repo(
     store = IndexStore(base_path=storage_path)
     index = store.load_index(owner, name)
     if not index:
-        return {"error": f"Repository not indexed: {owner}/{name}"}
+        return index_status_to_tool_error(store.inspect_index(owner, name))
 
     from ..storage.embedding_store import EmbeddingStore
     db_path = store._sqlite._db_path(owner, name)

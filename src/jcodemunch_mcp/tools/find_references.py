@@ -6,7 +6,7 @@ import time
 from typing import Optional
 
 from ..storage import IndexStore, result_cache_get, result_cache_put
-from ._utils import resolve_repo
+from ._utils import index_status_to_tool_error, resolve_repo
 
 
 def _build_import_name_index(index) -> dict[str, list[tuple[str, dict]]]:
@@ -31,6 +31,24 @@ def _get_import_index(index) -> dict[str, list[tuple[str, dict]]]:
     if index._import_name_index is None:
         index._import_name_index = _build_import_name_index(index)
     return index._import_name_index
+
+
+def _find_import_line(content: str, specifier: str) -> Optional[int]:
+    """Return the 1-based line number where ``specifier`` first appears in
+    quotes (single, double, or backtick) in ``content``.
+
+    Heuristic — matches ``from 'X' import``, ``import 'X'``, ``require('X')``,
+    ``import('X')``, ``from "X"``, etc. Robust to whitespace and quote style.
+    Returns None if the specifier isn't found in any quoting context.
+    """
+    if not content or not specifier:
+        return None
+    needles = (f'"{specifier}"', f"'{specifier}'", f"`{specifier}`")
+    for idx, line in enumerate(content.splitlines(), start=1):
+        for needle in needles:
+            if needle in line:
+                return idx
+    return None
 
 
 def _calling_symbols_in_file(
@@ -127,6 +145,25 @@ def _find_references_single(
     results = [{"file": f, "matches": m} for f, m in file_matches.items()]
     results.sort(key=lambda r: r["file"])
 
+    # Enrich each match with the line number of its import statement so
+    # downstream consumers (regex harvesters, IDE deeplinks, code review
+    # bots) can jump straight to the import site instead of opening the
+    # file and grepping. Heuristic: first line where the specifier
+    # appears quoted. Skipped silently when file content is unavailable
+    # (remote-only indexes); existing callers see additive `line` field.
+    if store is not None:
+        for ref in results:
+            try:
+                content = store.get_file_content(owner, name, ref["file"])
+            except Exception:
+                content = None
+            if not content:
+                continue
+            for match in ref["matches"]:
+                line = _find_import_line(content, match.get("specifier", ""))
+                if line is not None:
+                    match["line"] = line
+
     # Optional: enrich each reference with which symbols in that file call the identifier
     if include_call_chain and store is not None:
         for ref in results:
@@ -209,6 +246,31 @@ def _find_references_batch(
     }
 
 
+def _attach_runtime_to_response(response: dict, store, owner: str, name: str) -> dict:
+    """Phase 2: stamp file-level runtime confidence on every reference in
+    a find_references response (single or batch mode). No-op when no traces.
+    """
+    from ..runtime.confidence import attach_runtime_confidence_by_file
+    refs: list[dict] = []
+    if "references" in response:
+        # Singular mode
+        refs.extend(response["references"])
+    if "results" in response:
+        # Batch mode
+        for entry in response.get("results", []):
+            refs.extend(entry.get("references", []))
+    if not refs:
+        return response
+    summary = attach_runtime_confidence_by_file(
+        refs,
+        str(store._sqlite._db_path(owner, name)),
+        file_field="file",
+    )
+    if summary:
+        response.setdefault("_meta", {})["runtime_freshness"] = summary
+    return response
+
+
 def find_references(
     repo: str,
     identifier: Optional[str] = None,
@@ -258,10 +320,11 @@ def find_references(
     store = IndexStore(base_path=storage_path)
     index = store.load_index(owner, name)
     if not index:
-        return {"error": f"Repository not indexed: {owner}/{name}"}
+        return index_status_to_tool_error(store.inspect_index(owner, name))
 
     if identifiers is not None:
-        return _find_references_batch(identifiers, index, max_results, owner, name, start)
+        result = _find_references_batch(identifiers, index, max_results, owner, name, start)
+        return _attach_runtime_to_response(result, store, owner, name)
     else:
         repo_key = f"{owner}/{name}"
         specific_key = (identifier, max_results, include_call_chain)
@@ -271,11 +334,11 @@ def find_references(
             result["_meta"] = {**cached["_meta"],
                                "timing_ms": round((time.perf_counter() - start) * 1000, 1),
                                "cache_hit": True}
-            return result
+            return _attach_runtime_to_response(result, store, owner, name)
         result = _find_references_single(
             identifier, index, max_results, owner, name, start,
             include_call_chain=include_call_chain,
             store=store,
         )
         result_cache_put("find_references", repo_key, specific_key, result)
-        return result
+        return _attach_runtime_to_response(result, store, owner, name)

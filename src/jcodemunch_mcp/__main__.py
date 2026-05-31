@@ -1,5 +1,7 @@
-"""Allow running as ``python -m jcodemunch_mcp``."""
+"""Enable `python -m jcodemunch_mcp ...` invocation."""
 
 from .server import main
 
-main()
+
+if __name__ == "__main__":
+    main()

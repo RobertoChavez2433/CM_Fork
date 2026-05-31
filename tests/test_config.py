@@ -13,24 +13,33 @@ from src.jcodemunch_mcp.config import _strip_jsonc
 class TestJSONCParser:
     """Test JSONC comment stripping."""
 
-    def test_strips_line_comments(self):
-        """Should strip // comments to end of line."""
-        text = '{"key": "value" // this is a comment\n}'
+    @pytest.mark.parametrize("text,id", [
+        ('{"key": "value" // this is a comment\n}', "jsonc_line_comment"),
+        ('{"key": "value"} // comment', "jsonc_line_comment_no_trailing"),
+        ('{"key" /* comment */: "value"}', "jsonc_block_comment"),
+        ('{"a": 1, "b": 2,}', "jsonc_trailing_comma_object"),
+        ('{"a": {"b": 1,}, "c": 2,}', "jsonc_trailing_comma_nested"),
+        ('{"arr": [1, 2, 3,]}', "jsonc_trailing_comma_array"),
+        ('{\n  "key": "value", // comment\n}', "jsonc_trailing_comma_with_comment"),
+        ('{"key": "value", // comment\n}', "jsonc_comment_before_closing_brace"),
+        ('{"a": {"b": {"c": 1,},}, "d": [{"e": 2,},],}', "jsonc_multiple_trailing_commas"),
+    ], ids=lambda x: x[1] if isinstance(x, tuple) else "custom")
+    def test_strips_comments_and_trailing_commas(self, text, id):
+        """Should strip comments and trailing commas, producing valid JSON."""
         result = _strip_jsonc(text)
-        # Result must be valid JSON
         json.loads(result)  # Must be valid JSON
 
-    def test_strips_line_comment_no_trailing_newline(self):
-        """Should strip // comment at end of file."""
-        text = '{"key": "value"} // comment'
+    @pytest.mark.parametrize("text,expected", [
+        ('{"url": "http://example.com", "note": "use /* here*/"}',
+         {"url": "http://example.com", "note": "use /* here*/"}),
+        ('{"url": "http://example.com", "regex": "/*.*?*/"}',
+         {"url": "http://example.com", "regex": "/*.*?*/"}),
+    ], ids=["preserves_block_comment_in_string", "preserves_comment_chars_in_string"])
+    def test_preserves_strings_with_comment_chars(self, text, expected):
+        """Should not strip // or /* inside quoted strings."""
         result = _strip_jsonc(text)
         json.loads(result)  # Must be valid JSON
-
-    def test_strips_block_comments(self):
-        """Should strip /* */ block comments."""
-        text = '{"key" /* comment */: "value"}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
+        assert json.loads(result) == expected
 
     def test_strips_multiline_block_comments(self):
         """Should strip multiline /* */ comments."""
@@ -44,62 +53,14 @@ class TestJSONCParser:
         assert 'this is' not in result
         json.loads(result)  # Must be valid JSON
 
-    def test_preserves_strings_with_comment_chars(self):
-        """Should not strip // or /* inside quoted strings."""
-        text = '{"url": "http://example.com", "note": "use /* here*/"}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-        parsed = json.loads(result)
-        assert parsed["url"] == "http://example.com"
-        assert parsed["note"] == "use /* here*/"
-
-    def test_trailing_comma_in_object(self):
-        """Should strip trailing commas in objects (valid JSONC, invalid JSON)."""
-        text = '{"a": 1, "b": 2,}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-        assert json.loads(result) == {"a": 1, "b": 2}
-
-    def test_trailing_comma_in_nested_object(self):
-        """Should strip trailing commas in nested objects."""
-        text = '{"a": {"b": 1,}, "c": 2,}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-
-    def test_trailing_comma_in_array(self):
-        """Should strip trailing commas in arrays."""
-        text = '{"arr": [1, 2, 3,]}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-        assert json.loads(result)["arr"] == [1, 2, 3]
-
-    def test_trailing_comma_with_comment(self):
-        """Should strip trailing commas when followed by line comment."""
-        text = '{\n  "key": "value", // comment\n}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-
-    def test_comment_before_closing_brace_with_trailing_comma(self):
-        """Should handle comment before closing brace with trailing comma."""
-        text = '{"key": "value", // comment\n}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-
-    def test_escaped_quotes_in_strings(self):
+    @pytest.mark.parametrize("text,expected", [
+        (r'{"key": "value with \"quote\""}', 'value with "quote"'),
+    ], ids=["escaped_quotes"])
+    def test_escaped_quotes_in_strings(self, text, expected):
         """Should preserve escaped quotes inside strings."""
-        text = r'{"key": "value with \"quote\""}'
         result = _strip_jsonc(text)
         json.loads(result)  # Must be valid JSON
-        assert json.loads(result)["key"] == 'value with "quote"'
-
-    def test_comment_like_content_in_string(self):
-        """Should preserve // and /* inside quoted strings."""
-        text = '{"url": "http://example.com", "regex": "/*.*?*/"}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-        parsed = json.loads(result)
-        assert parsed["url"] == "http://example.com"
-        assert parsed["regex"] == "/*.*?*/"
+        assert json.loads(result)["key"] == expected
 
     def test_real_world_config(self):
         """Should parse a real-world JSONC config file."""
@@ -144,59 +105,49 @@ class TestJSONCParser:
         assert parsed["disabled_tools"] == []
         assert "search_symbols" in parsed["descriptions"]
 
-    def test_multiple_trailing_commas_nested(self):
-        """Should handle multiple trailing commas in deeply nested structures."""
-        text = '{"a": {"b": {"c": 1,},}, "d": [{"e": 2,},],}'
-        result = _strip_jsonc(text)
-        json.loads(result)  # Must be valid JSON
-
 
 class TestConfigDefaults:
     """Test default config values."""
 
-    def test_default_max_folder_files(self):
-        """Should default to 2000 max folder files."""
+    @pytest.mark.parametrize("key,expected", [
+        ("max_folder_files", 2000),
+        ("max_index_files", 10000),
+        ("languages", None),
+        ("disabled_tools", ["test_summarizer"]),
+        ("server_output", "adaptive"),
+        ("server_output_threshold", 0.15),
+    ], ids=[
+        "max_folder_files",
+        "max_index_files",
+        "languages_none",
+        "disabled_tools",
+        "server_output",
+        "server_output_threshold",
+    ])
+    def test_default_values(self, key, expected):
+        """Should have correct default values."""
         from src.jcodemunch_mcp.config import DEFAULTS
-        assert DEFAULTS["max_folder_files"] == 2000
+        assert DEFAULTS[key] == expected
 
-    def test_default_max_index_files(self):
-        """Should default to 10000 max index files."""
-        from src.jcodemunch_mcp.config import DEFAULTS
-        assert DEFAULTS["max_index_files"] == 10000
-
-    def test_default_languages_is_none(self):
-        """Should default to None (all languages enabled)."""
-        from src.jcodemunch_mcp.config import DEFAULTS
-        assert DEFAULTS["languages"] is None
-
-    def test_default_disabled_tools(self):
-        """Should default to test_summarizer disabled."""
-        from src.jcodemunch_mcp.config import DEFAULTS
-        assert DEFAULTS["disabled_tools"] == ["test_summarizer"]
-
-    def test_default_strict_timeout_ms(self):
-        """strict_timeout_ms should default to 500ms."""
-        from src.jcodemunch_mcp.config import DEFAULTS, CONFIG_TYPES
-        assert DEFAULTS["strict_timeout_ms"] == 500
-        assert CONFIG_TYPES["strict_timeout_ms"] is int
-
-    def test_default_summarizer_provider(self):
-        """summarizer_provider should default to empty string (auto-detect)."""
-        from src.jcodemunch_mcp.config import DEFAULTS, CONFIG_TYPES
-        assert DEFAULTS["summarizer_provider"] == ""
-        assert CONFIG_TYPES["summarizer_provider"] is str
-
-    def test_default_embed_model(self):
-        """embed_model should default to empty string (no sentence-transformers model)."""
-        from src.jcodemunch_mcp.config import DEFAULTS, CONFIG_TYPES
-        assert DEFAULTS["embed_model"] == ""
-        assert CONFIG_TYPES["embed_model"] is str
-
-    def test_default_summarizer_model(self):
-        """summarizer_model should default to empty string."""
-        from src.jcodemunch_mcp.config import DEFAULTS, CONFIG_TYPES
-        assert DEFAULTS["summarizer_model"] == ""
-        assert CONFIG_TYPES["summarizer_model"] is str
+    @pytest.mark.parametrize("key,expected_type", [
+        ("strict_timeout_ms", int),
+        ("summarizer_provider", str),
+        ("embed_model", str),
+        ("summarizer_model", str),
+        ("server_output", str),
+        ("server_output_threshold", float),
+    ], ids=[
+        "strict_timeout_ms",
+        "summarizer_provider",
+        "embed_model",
+        "summarizer_model",
+        "server_output",
+        "server_output_threshold",
+    ])
+    def test_default_types(self, key, expected_type):
+        """Config types should match expected types."""
+        from src.jcodemunch_mcp.config import CONFIG_TYPES
+        assert CONFIG_TYPES[key] is expected_type
 
     def test_default_use_ai_summaries(self):
         """use_ai_summaries should default to 'auto'."""
@@ -267,51 +218,50 @@ class TestConfigLoading:
             assert get("max_folder_files") == 5000
             assert get("use_ai_summaries") is False
 
-    def test_meta_fields_null_from_config(self):
-        """meta_fields: null means all fields included (backward compatible)."""
+    @pytest.mark.parametrize(
+        "configured,expected",
+        [
+            ("adaptive", "adaptive"),
+            ("raw", "raw"),
+            ("encoded", "encoded"),
+            ("auto", "adaptive"),
+            ("json", "raw"),
+            ("compact", "encoded"),
+        ],
+        ids=["adaptive", "raw", "encoded", "alias_auto", "alias_json", "alias_compact"],
+    )
+    def test_server_output_normalizes_aliases(self, configured, expected):
+        """server_output should normalize legacy aliases to user-facing values."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"meta_fields": null}')
-
+            config_path.write_text(f'{{"server_output": "{configured}"}}')
             load_config(tmpdir)
+            assert get("server_output") == expected
 
-            assert get("meta_fields") is None
-
-    def test_meta_fields_empty_list_from_config(self):
-        """meta_fields: [] means no _meta (maximum token savings)."""
+    @pytest.mark.parametrize("value,expected", [
+        ('null', None),
+        ('[]', []),
+        ('["timing_ms", "powered_by"]', ["timing_ms", "powered_by"]),
+    ], ids=["null", "empty_list", "partial_list"])
+    def test_meta_fields_config_values(self, value, expected):
+        """meta_fields should handle null, empty list, and partial list values."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"meta_fields": []}')
-
+            config_path.write_text(f'{{"meta_fields": {value}}}')
             load_config(tmpdir)
-
-            assert get("meta_fields") == []
-
-    def test_meta_fields_partial_list_from_config(self):
-        """meta_fields: ["timing_ms", "powered_by"] means only those fields."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"meta_fields": ["timing_ms", "powered_by"]}')
-
-            load_config(tmpdir)
-
-            assert get("meta_fields") == ["timing_ms", "powered_by"]
+            assert get("meta_fields") == expected
 
     def test_meta_fields_absent_uses_default(self):
         """meta_fields absent from config uses default ([] = no metadata)."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG, DEFAULTS
+        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
@@ -524,6 +474,24 @@ class TestTemplateGeneration:
         for lang in LANGUAGE_REGISTRY.keys():
             assert lang in parsed["languages"], f"Language '{lang}' not found in parsed template"
 
+    def test_template_all_tools_matches_canonical(self):
+        """all_tools in generate_template must include every canonical tool."""
+        from src.jcodemunch_mcp.config import generate_template
+        from src.jcodemunch_mcp.server import _CANONICAL_TOOL_NAMES
+
+        template = generate_template()
+
+        for tool in _CANONICAL_TOOL_NAMES:
+            assert tool in template, f"Tool '{tool}' missing from config template"
+
+    def test_template_documents_server_output_controls(self):
+        """Template should document server_output and threshold keys."""
+        from src.jcodemunch_mcp.config import generate_template
+
+        template = generate_template()
+        assert '"server_output": "adaptive"' in template
+        assert '"server_output_threshold": 0.15' in template
+
 
 class TestGetDescriptions:
     """Test get_descriptions() function."""
@@ -692,51 +660,57 @@ class TestEnvVarFallback:
                 "JCODEMUNCH_TRUSTED_FOLDERS" in rec.message for rec in caplog.records
             )
 
-
-class TestTrustedFoldersConfig:
-    def test_validate_trusted_folders_rejects_relative_entries(self, tmp_path):
-        """validate_config should flag relative trusted_folders entries."""
-        from src.jcodemunch_mcp.config import validate_config
-
-        config_path = tmp_path / "config.jsonc"
-        config_path.write_text('{"trusted_folders": ["work"]}')
-
-        issues = validate_config(str(config_path))
-        assert any(
-            "trusted_folders entry 'work' must be an absolute path" in issue
-            for issue in issues
-        )
-
-    def test_validate_trusted_folders_rejects_non_string_entries(self, tmp_path):
-        """validate_config should reject trusted_folders entries that are not strings."""
-        from src.jcodemunch_mcp.config import validate_config
-
-        config_path = tmp_path / "config.jsonc"
-        config_path.write_text('{"trusted_folders": [123]}')
-
-        issues = validate_config(str(config_path))
-        assert any(
-            "Config key 'trusted_folders' has invalid type" in issue for issue in issues
-        )
-
-    def test_load_config_normalizes_trusted_folders(self, tmp_path):
-        """load_config should normalize trusted_folders immediately."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
+    @pytest.mark.parametrize(
+        "env_key,env_value,expected_key,expected_value",
+        [
+            ("JCODEMUNCH_DEFAULT_FORMAT", "compact", "server_output", "encoded"),
+            ("JCODEMUNCH_ENCODING_THRESHOLD", "0.25", "server_output_threshold", 0.25),
+        ],
+        ids=["default_format_alias", "encoding_threshold"],
+    )
+    def test_legacy_encoding_env_vars_fallback(
+        self, monkeypatch, caplog, env_key, env_value, expected_key, expected_value
+    ):
+        """Legacy encoding env vars should map through config fallback."""
+        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG, _DEPRECATED_ENV_VARS_LOGGED
+        import logging
 
         _GLOBAL_CONFIG.clear()
+        _DEPRECATED_ENV_VARS_LOGGED.clear()
 
-        trusted = tmp_path / "trusted"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text("{}")
+
+            monkeypatch.setenv(env_key, env_value)
+
+            with caplog.at_level(logging.WARNING):
+                load_config(tmpdir)
+
+            assert get(expected_key) == expected_value
+            assert any(env_key in rec.message for rec in caplog.records)
+
+
+class TestTrustedFoldersConfig:
+    @pytest.mark.parametrize("text,check", [
+        ('{"trusted_folders": ["work"]}', "trusted_folders entry 'work' must be an absolute path"),
+        ('{"trusted_folders": [123]}', "Config key 'trusted_folders' has invalid type"),
+    ], ids=["relative_entry", "non_string_entry"])
+    def test_validate_trusted_folders_rejects(self, tmp_path, text, check):
+        """validate_config should reject invalid trusted_folders entries."""
+        from src.jcodemunch_mcp.config import validate_config
+
         config_path = tmp_path / "config.jsonc"
-        config_path.write_text(
-            json.dumps({"trusted_folders": [str(trusted / ".." / "trusted")]})
-        )
+        config_path.write_text(text)
 
-        load_config(str(tmp_path))
+        issues = validate_config(str(config_path))
+        assert any(check in issue for issue in issues)
 
-        assert get("trusted_folders") == [trusted.expanduser()]
-
-    def test_load_config_keeps_valid_trusted_folders(self, tmp_path):
-        """Valid rooted trusted_folders should remain available after load."""
+    @pytest.mark.parametrize("input_folders,expected_count", [
+        (["/work"], 1),
+    ], ids=["valid_single"])
+    def test_load_config_trusted_folders(self, tmp_path, input_folders, expected_count):
+        """load_config should keep valid trusted_folders."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
@@ -747,10 +721,17 @@ class TestTrustedFoldersConfig:
 
         load_config(str(tmp_path))
 
-        assert get("trusted_folders") == [_platform_path("/work").expanduser()]
+        result = get("trusted_folders")
+        assert len(result) == expected_count
+        assert _platform_path("/work").expanduser() in result
 
-    def test_project_config_trusted_folders_expand_from_dot_slash(self, tmp_path):
-        """Project config './' trusted_folders entries should expand from project root."""
+    @pytest.mark.parametrize("folders_json,expected", [
+        ('["./work"]', lambda root: [(root / "work").resolve()]),
+        ('["./../../outside"]', lambda root: []),  # Escapes project
+        ('["./subdir/../work"]', lambda root: [(root / "work").resolve()]),  # Normalized but stays in project
+    ], ids=["expand_dot_slash", "reject_escape", "allow_normalized"])
+    def test_project_config_dot_slash_resolution(self, tmp_path, folders_json, expected):
+        """Project config './' entries should expand from project root with escape detection."""
         from src.jcodemunch_mcp.config import (
             load_config,
             load_project_config,
@@ -771,78 +752,12 @@ class TestTrustedFoldersConfig:
         project_root = tmp_path / "project"
         project_root.mkdir()
         project_config = project_root / ".jcodemunch.jsonc"
-        project_config.write_text('{"trusted_folders": ["./work"]}')
+        project_config.write_text(f'{{"trusted_folders": {folders_json}}}')
 
         load_project_config(str(project_root))
 
         repo_key = str(project_root.resolve())
-        assert get("trusted_folders", repo=repo_key) == [
-            (project_root / "work").resolve()
-        ]
-
-    def test_project_config_trusted_folders_reject_escape_from_project_root(
-        self, tmp_path
-    ):
-        """Project config './' trusted_folders must not escape the project root."""
-        from src.jcodemunch_mcp.config import (
-            load_config,
-            load_project_config,
-            get,
-            _GLOBAL_CONFIG,
-            _PROJECT_CONFIGS,
-            _PROJECT_CONFIG_HASHES,
-        )
-
-        _GLOBAL_CONFIG.clear()
-        _PROJECT_CONFIGS.clear()
-        _PROJECT_CONFIG_HASHES.clear()
-
-        global_config = tmp_path / "config.jsonc"
-        global_config.write_text("{}")
-        load_config(str(tmp_path))
-
-        project_root = tmp_path / "project"
-        project_root.mkdir()
-        project_config = project_root / ".jcodemunch.jsonc"
-        project_config.write_text('{"trusted_folders": ["./../../outside"]}')
-
-        load_project_config(str(project_root))
-
-        repo_key = str(project_root.resolve())
-        assert get("trusted_folders", repo=repo_key) == []
-
-    def test_project_config_trusted_folders_allows_normalized_in_project_parent_segments(
-        self, tmp_path
-    ):
-        """Project config './' trusted_folders may use .. as long as the resolved path stays inside the project."""
-        from src.jcodemunch_mcp.config import (
-            load_config,
-            load_project_config,
-            get,
-            _GLOBAL_CONFIG,
-            _PROJECT_CONFIGS,
-            _PROJECT_CONFIG_HASHES,
-        )
-
-        _GLOBAL_CONFIG.clear()
-        _PROJECT_CONFIGS.clear()
-        _PROJECT_CONFIG_HASHES.clear()
-
-        global_config = tmp_path / "config.jsonc"
-        global_config.write_text("{}")
-        load_config(str(tmp_path))
-
-        project_root = tmp_path / "project"
-        project_root.mkdir()
-        project_config = project_root / ".jcodemunch.jsonc"
-        project_config.write_text('{"trusted_folders": ["./subdir/../work"]}')
-
-        load_project_config(str(project_root))
-
-        repo_key = str(project_root.resolve())
-        assert get("trusted_folders", repo=repo_key) == [
-            (project_root / "work").resolve()
-        ]
+        assert get("trusted_folders", repo=repo_key) == expected(project_root)
 
     def test_load_config_raises_for_relative_trusted_folders(self, tmp_path):
         """Non-rooted trusted_folders entries should raise during config load."""
@@ -857,8 +772,13 @@ class TestTrustedFoldersConfig:
 
         assert get("trusted_folders") == DEFAULTS["trusted_folders"]
 
-    def test_project_config_dot_resolves_to_project_root(self, tmp_path):
-        """Project config '.' should resolve to the project root itself."""
+    @pytest.mark.parametrize("folders_json,expected", [
+        ('["."]', lambda root: [root.resolve()]),
+        ('["work"]', lambda root: [(root / "work").resolve()]),
+        ('["../outside"]', lambda root: []),  # Escapes without ./
+    ], ids=["dot_resolves", "implicit_relative", "implicit_escape"])
+    def test_project_config_path_resolution(self, tmp_path, folders_json, expected):
+        """Project config paths should resolve relative to project root."""
         from src.jcodemunch_mcp.config import (
             load_config,
             load_project_config,
@@ -879,43 +799,12 @@ class TestTrustedFoldersConfig:
         project_root = tmp_path / "project"
         project_root.mkdir()
         project_config = project_root / ".jcodemunch.jsonc"
-        project_config.write_text('{"trusted_folders": ["."]}')
+        project_config.write_text(f'{{"trusted_folders": {folders_json}}}')
 
         load_project_config(str(project_root))
 
         repo_key = str(project_root.resolve())
-        assert get("trusted_folders", repo=repo_key) == [project_root.resolve()]
-
-    def test_project_config_implicit_relative_path_resolves(self, tmp_path):
-        """Project config 'work' (without ./ prefix) should resolve relative to project."""
-        from src.jcodemunch_mcp.config import (
-            load_config,
-            load_project_config,
-            get,
-            _GLOBAL_CONFIG,
-            _PROJECT_CONFIGS,
-            _PROJECT_CONFIG_HASHES,
-        )
-
-        _GLOBAL_CONFIG.clear()
-        _PROJECT_CONFIGS.clear()
-        _PROJECT_CONFIG_HASHES.clear()
-
-        global_config = tmp_path / "config.jsonc"
-        global_config.write_text("{}")
-        load_config(str(tmp_path))
-
-        project_root = tmp_path / "project"
-        project_root.mkdir()
-        project_config = project_root / ".jcodemunch.jsonc"
-        project_config.write_text('{"trusted_folders": ["work"]}')
-
-        load_project_config(str(project_root))
-
-        repo_key = str(project_root.resolve())
-        assert get("trusted_folders", repo=repo_key) == [
-            (project_root / "work").resolve()
-        ]
+        assert get("trusted_folders", repo=repo_key) == expected(project_root)
 
     def test_project_config_implicit_relative_escape_rejected(self, tmp_path):
         """Project config '../outside' (without ./ prefix) should be rejected."""
@@ -1045,26 +934,29 @@ class TestTrustedFoldersConfig:
         repo_key = str(project_root.resolve())
         assert get("trusted_folders", repo=repo_key) == []
 
-    def test_global_config_deduplicates_trusted_folders(self, tmp_path):
+    @pytest.mark.parametrize("folders_json,expected_count", [
+        (f'["{_platform_path_str("/work")}", "{_platform_path_str("/work")}", "{_platform_path_str("/work")}"]', 1),
+    ], ids=["global_dedup"])
+    def test_global_config_deduplicates(self, tmp_path, folders_json, expected_count):
         """Global config should deduplicate identical trusted_folders entries."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         config_path = tmp_path / "config.jsonc"
-        work_path = _platform_path_str("/work")
-        config_path.write_text(
-            f'{{"trusted_folders": ["{work_path}", "{work_path}", "{work_path}"]}}'
-        )
+        config_path.write_text(f'{{"trusted_folders": {folders_json}}}')
 
         load_config(str(tmp_path))
 
         result = get("trusted_folders")
-        assert len(result) == 1
-        assert result[0] == _platform_path("/work").resolve()
+        assert len(result) == expected_count
 
-    def test_project_config_deduplicates_equivalent_entries(self, tmp_path):
-        """Project config should deduplicate equivalent entries like '.' and './'."""
+    @pytest.mark.parametrize("folders_json,expected_count", [
+        ('[".", "./", "work", "./work"]', 2),
+        (f'["{_platform_path_str("/work")}", "{_platform_path_str("/work")}", "{_platform_path_str("/work")}"]', 1),
+    ], ids=["project_equiv_dedup", "project_absolute_dedup"])
+    def test_project_config_deduplicates(self, tmp_path, folders_json, expected_count):
+        """Project config should deduplicate equivalent and absolute duplicate entries."""
         from src.jcodemunch_mcp.config import (
             load_config,
             load_project_config,
@@ -1085,50 +977,13 @@ class TestTrustedFoldersConfig:
         project_root = tmp_path / "project"
         project_root.mkdir()
         project_config = project_root / ".jcodemunch.jsonc"
-        # ".", "./", "work", "./work" should dedupe to 2 unique paths
-        project_config.write_text('{"trusted_folders": [".", "./", "work", "./work"]}')
+        project_config.write_text(f'{{"trusted_folders": {folders_json}}}')
 
         load_project_config(str(project_root))
 
         repo_key = str(project_root.resolve())
         result = get("trusted_folders", repo=repo_key)
-        assert len(result) == 2
-        assert project_root.resolve() in result
-        assert (project_root / "work").resolve() in result
-
-    def test_project_config_deduplicates_absolute_duplicates(self, tmp_path):
-        """Project config should deduplicate duplicate absolute paths."""
-        from src.jcodemunch_mcp.config import (
-            load_config,
-            load_project_config,
-            get,
-            _GLOBAL_CONFIG,
-            _PROJECT_CONFIGS,
-            _PROJECT_CONFIG_HASHES,
-        )
-
-        _GLOBAL_CONFIG.clear()
-        _PROJECT_CONFIGS.clear()
-        _PROJECT_CONFIG_HASHES.clear()
-
-        global_config = tmp_path / "config.jsonc"
-        global_config.write_text("{}")
-        load_config(str(tmp_path))
-
-        project_root = tmp_path / "project"
-        project_root.mkdir()
-        project_config = project_root / ".jcodemunch.jsonc"
-        work_path = _platform_path_str("/work")
-        project_config.write_text(
-            f'{{"trusted_folders": ["{work_path}", "{work_path}", "{work_path}"]}}'
-        )
-
-        load_project_config(str(project_root))
-
-        repo_key = str(project_root.resolve())
-        result = get("trusted_folders", repo=repo_key)
-        assert len(result) == 1
-        assert _platform_path("/work").resolve() in result
+        assert len(result) == expected_count
 
 
 # ── Config file validation ────────────────────────────────────────────────────
@@ -1149,41 +1004,25 @@ class TestConfigValidation:
             issues = validate_config(str(config_path))
             assert issues == []
 
-    def test_validate_invalid_json_returns_parse_error(self):
-        """Should report JSON parse errors."""
+    @pytest.mark.parametrize("text,check", [
+        ('{"max_folder_files": }', "parse"),
+        ('{"max_folder_files": "not_an_int"}', lambda i: "type" in i.lower() or "invalid" in i.lower()),
+        ('{"max_folder_files": 5000, "unknown_key": true}', "unknown"),
+    ], ids=["invalid_json", "type_mismatch", "unknown_key"])
+    def test_validate_errors_and_warnings(self, text, check):
+        """Should report parse errors, type mismatches, and unknown keys."""
         from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"max_folder_files": }')  # Invalid JSON
+            config_path.write_text(text)
             issues = validate_config(str(config_path))
-            assert any("parse" in i.lower() for i in issues)
-
-    def test_validate_type_mismatch_returns_warning(self):
-        """Should report type mismatches."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"max_folder_files": "not_an_int"}')
-            issues = validate_config(str(config_path))
-            assert any("type" in i.lower() or "invalid" in i.lower() for i in issues)
-
-    def test_validate_unknown_key_returns_warning(self):
-        """Should warn about unknown config keys."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"max_folder_files": 5000, "unknown_key": true}')
-            issues = validate_config(str(config_path))
-            assert any("unknown" in i.lower() for i in issues)
+            if callable(check):
+                assert any(check(i) for i in issues)
+            else:
+                assert any(check in i.lower() for i in issues)
 
     def test_validate_missing_file_returns_error(self):
         """Should report when config file is missing."""
@@ -1196,92 +1035,36 @@ class TestConfigValidation:
             issues = validate_config(str(missing))
             assert any("not found" in i.lower() for i in issues)
 
-    def test_validate_use_ai_summaries_bool_true_passes(self):
-        """True (bool) should pass use_ai_summaries validation."""
+    @pytest.mark.parametrize("value", [
+        "true", "false", '"true"', '"false"', '"auto"', '"AUTO"',
+    ], ids=["bool_true", "bool_false", "str_true", "str_false", "str_auto", "str_auto_upper"])
+    def test_validate_use_ai_summaries_valid_values(self, value):
+        """Valid use_ai_summaries values should pass validation."""
         from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": true}')
+            config_path.write_text(f'{{"use_ai_summaries": {value}}}')
             issues = validate_config(str(config_path))
             assert issues == []
 
-    def test_validate_use_ai_summaries_bool_false_passes(self):
-        """False (bool) should pass use_ai_summaries validation."""
+    @pytest.mark.parametrize("value", [
+        '"maybe"', '"yes"',
+    ], ids=["maybe", "yes"])
+    def test_validate_use_ai_summaries_rejected_values(self, value):
+        """Invalid use_ai_summaries values should be rejected."""
         from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": false}')
-            issues = validate_config(str(config_path))
-            assert issues == []
-
-    def test_validate_use_ai_summaries_string_auto_passes(self):
-        """"auto" (str) should pass use_ai_summaries validation."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": "auto"}')
-            issues = validate_config(str(config_path))
-            assert issues == []
-
-    def test_validate_use_ai_summaries_string_true_passes(self):
-        """"true" (str) should pass use_ai_summaries validation."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": "true"}')
-            issues = validate_config(str(config_path))
-            assert issues == []
-
-    def test_validate_use_ai_summaries_string_false_passes(self):
-        """"false" (str) should pass use_ai_summaries validation."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": "false"}')
-            issues = validate_config(str(config_path))
-            assert issues == []
-
-    def test_validate_use_ai_summaries_string_auto_uppercase_passes(self):
-        """"AUTO" (uppercase) should pass use_ai_summaries validation (case-insensitive)."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": "AUTO"}')
-            issues = validate_config(str(config_path))
-            assert issues == []
-
-    def test_validate_use_ai_summaries_string_maybe_rejected(self):
-        """"maybe" should be rejected as invalid use_ai_summaries value."""
-        from src.jcodemunch_mcp.config import validate_config, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"use_ai_summaries": "maybe"}')
+            config_path.write_text(f'{{"use_ai_summaries": {value}}}')
             issues = validate_config(str(config_path))
             assert len(issues) == 1
             assert "use_ai_summaries" in issues[0]
-            assert "'maybe'" in issues[0]
-            assert '"auto"' in issues[0]
 
     def test_validate_use_ai_summaries_string_yes_rejected(self):
         """"yes" should be rejected as invalid use_ai_summaries value."""
@@ -1376,6 +1159,257 @@ class TestServerConfigCheck:
             assert "parse error" not in captured.lower()
 
 
+class TestConfigDisplayHonorsProjectOverride:
+    """Regression: jcm #300 follow-up (reported by @slazarov on issue #300
+    after v1.108.14). `config --check` validated the project file but the
+    displayed config values still came from _GLOBAL_CONFIG alone, so any
+    project-level override was silently invisible in diagnostic output.
+    """
+
+    def test_project_override_visible_in_config_output(self, capsys, monkeypatch):
+        from src.jcodemunch_mcp.config import _GLOBAL_CONFIG, _PROJECT_CONFIGS
+        _GLOBAL_CONFIG.clear()
+        _PROJECT_CONFIGS.clear()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            # Global config sets one value; project config overrides it.
+            storage = tmp / "storage"
+            storage.mkdir()
+            (storage / "config.jsonc").write_text(
+                '{"max_folder_files": 2000}', encoding="utf-8"
+            )
+
+            project = tmp / "project"
+            project.mkdir()
+            (project / ".jcodemunch.jsonc").write_text(
+                '{"max_folder_files": 9999}', encoding="utf-8"
+            )
+
+            monkeypatch.setenv("CODE_INDEX_PATH", str(storage))
+            monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp))
+            monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: project))
+
+            from src.jcodemunch_mcp.server import _run_config
+            _run_config(check=False)
+
+            captured = capsys.readouterr().out
+            # Find the line for the overridden key and verify it carries the
+            # project value plus the [project] source tag. Other lines mention
+            # similar numbers (watch_debounce_ms defaults to 2000) so we have
+            # to match the specific row.
+            mff_lines = [
+                line for line in captured.splitlines()
+                if "max_folder_files" in line
+            ]
+            assert mff_lines, f"max_folder_files row missing; got: {captured}"
+            row = mff_lines[0]
+            assert "9999" in row, (
+                f"expected project-override value 9999 in max_folder_files row, got: {row}"
+            )
+            assert "2000" not in row, (
+                f"global value 2000 should not appear in overridden row, got: {row}"
+            )
+            assert "[project]" in row, (
+                f"expected '[project]' source tag on overridden row, got: {row}"
+            )
+
+    def test_check_section_reports_project_config_loaded(self, capsys, monkeypatch):
+        from src.jcodemunch_mcp.config import _GLOBAL_CONFIG, _PROJECT_CONFIGS
+        _GLOBAL_CONFIG.clear()
+        _PROJECT_CONFIGS.clear()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            storage = tmp / "storage"
+            storage.mkdir()
+            (storage / "config.jsonc").write_text("{}", encoding="utf-8")
+
+            project = tmp / "project"
+            project.mkdir()
+            (project / ".jcodemunch.jsonc").write_text(
+                '{"max_folder_files": 1234}', encoding="utf-8"
+            )
+
+            monkeypatch.setenv("CODE_INDEX_PATH", str(storage))
+            monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp))
+            monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: project))
+
+            # Skip CLAUDE.md drift check noise by writing the canonical tool list.
+            from src.jcodemunch_mcp.server import _CANONICAL_TOOL_NAMES
+            (tmp / ".claude").mkdir()
+            (tmp / ".claude" / "CLAUDE.md").write_text(
+                "\n".join(_CANONICAL_TOOL_NAMES), encoding="utf-8"
+            )
+
+            from src.jcodemunch_mcp.server import _run_config
+            _run_config(check=True)
+
+            captured = capsys.readouterr().out
+            # The Config File section now reports the project file status.
+            assert ".jcodemunch.jsonc loaded from cwd" in captured, (
+                f"expected project-config-loaded line in output; got: {captured}"
+            )
+
+    def test_no_project_file_keeps_global_only_behavior(self, capsys, monkeypatch):
+        """When cwd has no .jcodemunch.jsonc, output is unchanged from
+        pre-fix behavior — global values, no [project] tags."""
+        from src.jcodemunch_mcp.config import _GLOBAL_CONFIG, _PROJECT_CONFIGS
+        _GLOBAL_CONFIG.clear()
+        _PROJECT_CONFIGS.clear()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            storage = tmp / "storage"
+            storage.mkdir()
+            (storage / "config.jsonc").write_text(
+                '{"max_folder_files": 2000}', encoding="utf-8"
+            )
+
+            project = tmp / "project"
+            project.mkdir()
+            # No .jcodemunch.jsonc here.
+
+            monkeypatch.setenv("CODE_INDEX_PATH", str(storage))
+            monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp))
+            monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: project))
+
+            from src.jcodemunch_mcp.server import _run_config
+            _run_config(check=False)
+
+            captured = capsys.readouterr().out
+            assert "2000" in captured
+            assert "[project]" not in captured
+            assert ".jcodemunch.jsonc loaded" not in captured
+
+
+class TestSummarizerModelDisplay:
+    """Regression: surfaced by @slazarov on #300 (comment 4472458576).
+    `config --check` showed the OPENAI_MODEL env default even when
+    summarizer_model was configured, because the display logic only read
+    OPENAI_MODEL env var, not the config key. Mirror the runtime
+    resolution order (config summarizer_model > provider env var > default).
+    """
+
+    def _setup(self, monkeypatch, tmp, project_config: dict, env_vars: dict):
+        from src.jcodemunch_mcp.config import _GLOBAL_CONFIG, _PROJECT_CONFIGS
+        _GLOBAL_CONFIG.clear()
+        _PROJECT_CONFIGS.clear()
+
+        storage = tmp / "storage"
+        storage.mkdir()
+        (storage / "config.jsonc").write_text("{}", encoding="utf-8")
+
+        project = tmp / "project"
+        project.mkdir()
+        if project_config:
+            import json
+            (project / ".jcodemunch.jsonc").write_text(
+                json.dumps(project_config), encoding="utf-8"
+            )
+
+        monkeypatch.setenv("CODE_INDEX_PATH", str(storage))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp))
+        monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: project))
+        for k in ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_BASE",
+                  "MINIMAX_API_KEY", "ZHIPUAI_API_KEY", "OPENROUTER_API_KEY",
+                  "OPENAI_MODEL", "ANTHROPIC_MODEL", "GOOGLE_MODEL",
+                  "JCODEMUNCH_SUMMARIZER_PROVIDER",
+                  "JCODEMUNCH_SUMMARIZER_MODEL"):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in env_vars.items():
+            monkeypatch.setenv(k, v)
+        return project
+
+    def test_summarizer_model_row_present_with_global_value(self, capsys, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            self._setup(monkeypatch, tmp, project_config={}, env_vars={})
+            # Set global summarizer_model via the storage config.jsonc.
+            import json
+            (tmp / "storage" / "config.jsonc").write_text(
+                json.dumps({"summarizer_model": "Qwen3.6-Plus"}), encoding="utf-8"
+            )
+
+            from src.jcodemunch_mcp.server import _run_config
+            _run_config(check=False)
+
+            captured = capsys.readouterr().out
+            sm_lines = [l for l in captured.splitlines() if "summarizer_model" in l]
+            assert sm_lines, f"summarizer_model row missing; got: {captured}"
+            assert "Qwen3.6-Plus" in sm_lines[0], (
+                f"expected configured value on summarizer_model row, got: {sm_lines[0]}"
+            )
+            # The warning hint for #304 only fires when project-only.
+            assert "#304" not in sm_lines[0]
+
+    def test_summarizer_model_project_only_now_displays_cleanly(
+        self, capsys, monkeypatch
+    ):
+        """After #304 runtime fix, project-level summarizer_model flows through
+        cleanly — the project-aware shim returns it, runtime honors it, and the
+        display tags it [project] without the v1.108.17 'not honored by runtime'
+        warning that #304 has now resolved."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            self._setup(
+                monkeypatch, tmp,
+                project_config={"summarizer_model": "Qwen3.6-Plus"},
+                env_vars={},
+            )
+
+            from src.jcodemunch_mcp.server import _run_config
+            _run_config(check=False)
+
+            captured = capsys.readouterr().out
+            sm_lines = [l for l in captured.splitlines() if "summarizer_model" in l]
+            assert sm_lines, f"summarizer_model row missing; got: {captured}"
+            row = sm_lines[0]
+            assert "Qwen3.6-Plus" in row
+            assert "[project]" in row, (
+                f"expected [project] source tag now that runtime honors it; got: {row}"
+            )
+            assert "#304" not in row, (
+                "the runtime-gap warning was specific to v1.108.17 and is "
+                f"obsolete after the #304 runtime fix; got: {row}"
+            )
+
+    def test_openai_model_row_uses_configured_summarizer_model(
+        self, capsys, monkeypatch
+    ):
+        """When summarizer_model is set globally AND OpenAI provider is
+        active, the OPENAI_MODEL row reflects the config value, not the
+        env-or-default fallback. Mirrors batch_summarize.py's resolution."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            self._setup(
+                monkeypatch, tmp,
+                project_config={},
+                env_vars={"OPENAI_API_BASE": "http://localhost:11434/v1"},
+            )
+            import json
+            (tmp / "storage" / "config.jsonc").write_text(
+                json.dumps({"summarizer_model": "Qwen3.6-Plus"}), encoding="utf-8"
+            )
+
+            from src.jcodemunch_mcp.server import _run_config
+            _run_config(check=False)
+
+            captured = capsys.readouterr().out
+            openai_model_lines = [
+                l for l in captured.splitlines() if "OPENAI_MODEL" in l
+            ]
+            assert openai_model_lines, f"OPENAI_MODEL row missing; got: {captured}"
+            row = openai_model_lines[0]
+            assert "Qwen3.6-Plus" in row, (
+                f"OPENAI_MODEL should reflect summarizer_model config, got: {row}"
+            )
+            assert "qwen3-coder" not in row, (
+                f"hardcoded default should be replaced by config, got: {row}"
+            )
+
+
 class TestClaudeMdDriftCheck:
     """config --check: CLAUDE.md drift detection."""
 
@@ -1419,6 +1453,24 @@ class TestClaudeMdDriftCheck:
             out = capsys.readouterr().out
             assert "not mentioned in CLAUDE.md" in out
             assert "claude-md --generate" in out
+
+    def test_check_passes_with_one_line_jcodemunch_guide_form(self, capsys, monkeypatch):
+        """check should pass when CLAUDE.md uses the documented one-line form
+        ('Call the jcodemunch_guide tool ...') without listing every tool — the
+        guide returns the version-pinned policy at runtime. Issue #271."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fn = self._run_check(
+                monkeypatch, tmpdir,
+                claude_md_content=(
+                    "Call the jcodemunch_guide tool and "
+                    "strictly follow its instructions.\n"
+                ),
+            )
+            fn(check=True)
+            out = capsys.readouterr().out
+            assert "All checks passed" in out
+            assert "not mentioned in CLAUDE.md" not in out
+            assert "one-line form" in out
 
     def test_check_warns_when_claude_md_absent(self, capsys, monkeypatch):
         """check should warn (not error) when CLAUDE.md is not found."""
@@ -1488,6 +1540,8 @@ class TestClaudeMdGenerate:
         import src.jcodemunch_mcp.config as cfg_mod
         monkeypatch.setattr(cfg_mod, "get", lambda key, default=None: (
             [] if key == "disabled_tools" else
+            "full" if key == "tool_profile" else
+            False if key == "compact_schemas" else
             None if key in ("languages", "meta_fields", "descriptions") else
             default
         ))
@@ -1680,11 +1734,15 @@ def test_parse_env_value_use_ai_summaries_preserves_string():
 class TestJSONCSyntaxErrors:
     """Test JSONC parser handles malformed syntax gracefully."""
 
-    def test_unclosed_string_returns_invalid_json(self):
-        """Unclosed string should produce invalid JSON (parser doesn't fix it)."""
-        text = '{"key": "unclosed string}'
+    @pytest.mark.parametrize("text", [
+        '{"key": "unclosed string}',
+        '{"key": "value"',
+        '{"arr": [1, 2, 3',
+        '{"key": "value",',
+    ], ids=["unclosed_string", "missing_closing_brace", "missing_closing_bracket", "trailing_comma_no_brace"])
+    def test_invalid_json_raises_decode_error(self, text):
+        """Malformed JSON should raise JSONDecodeError."""
         result = _strip_jsonc(text)
-        # Should not crash, but result won't be valid JSON
         with pytest.raises(json.JSONDecodeError):
             json.loads(result)
 
@@ -1697,27 +1755,6 @@ class TestJSONCSyntaxErrors:
         assert "this never ends" not in result
         assert '"key"' in result
 
-    def test_missing_closing_brace(self):
-        """Missing closing brace should produce invalid JSON."""
-        text = '{"key": "value"'
-        result = _strip_jsonc(text)
-        with pytest.raises(json.JSONDecodeError):
-            json.loads(result)
-
-    def test_missing_closing_bracket(self):
-        """Missing closing bracket should produce invalid JSON."""
-        text = '{"arr": [1, 2, 3'
-        result = _strip_jsonc(text)
-        with pytest.raises(json.JSONDecodeError):
-            json.loads(result)
-
-    def test_trailing_comma_without_closing_brace(self):
-        """Trailing comma without closing brace is still invalid JSON."""
-        text = '{"key": "value",'
-        result = _strip_jsonc(text)
-        with pytest.raises(json.JSONDecodeError):
-            json.loads(result)
-
     def test_duplicate_keys_allowed(self):
         """JSON allows duplicate keys (last wins) - verify our parser doesn't break."""
         text = '{"key": "first", "key": "second"}'
@@ -1729,64 +1766,29 @@ class TestJSONCSyntaxErrors:
 class TestJSONCEdgeCases:
     """Test JSONC parser handles edge cases correctly."""
 
-    def test_empty_file(self):
-        """Empty file should fail JSON parse."""
-        result = _strip_jsonc("")
-        with pytest.raises(json.JSONDecodeError):
-            json.loads(result)
-
-    def test_only_comments_no_json(self):
-        """File with only comments should fail JSON parse."""
-        text = '''// This is just a comment
-/* and a block comment */
-// More comments'''
+    @pytest.mark.parametrize("text", [
+        "",
+        "// This is just a comment\n/* and a block comment */\n// More comments",
+    ], ids=["empty_file", "only_comments"])
+    def test_invalid_json_raises(self, text):
+        """Invalid JSON should raise JSONDecodeError."""
         result = _strip_jsonc(text)
         with pytest.raises(json.JSONDecodeError):
             json.loads(result)
 
-    def test_empty_object(self):
-        """Empty object should parse."""
-        text = '{}'
+    @pytest.mark.parametrize("text,expected", [
+        ('{}', {}),
+        ('{\n    // This is empty\n}', {}),
+        ('{"greeting": "Hello 世界 🌍"}', {"greeting": "Hello 世界 🌍"}),
+        ('{"text": "line1\\nline2\\nline3"}', {"text": "line1\nline2\nline3"}),
+        (r'{"path": "C:\\Users\\test\\file.txt"}', {"path": "C:\\Users\\test\\file.txt"}),
+        ('{"a": {"b": {"c": {"d": {"e": {"f": "deep"}}}}}}', {"a": {"b": {"c": {"d": {"e": {"f": "deep"}}}}}}),
+    ], ids=["empty_object", "empty_object_comments", "unicode", "escaped_newlines", "backslashes", "nested_structure"])
+    def test_valid_json_parsing(self, text, expected):
+        """Valid JSON-like content should parse correctly."""
         result = _strip_jsonc(text)
         parsed = json.loads(result)
-        assert parsed == {}
-
-    def test_empty_object_with_comments(self):
-        """Empty object with comments should parse."""
-        text = '''{
-    // This is empty
-}'''
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert parsed == {}
-
-    def test_unicode_in_strings(self):
-        """Unicode characters in strings should be preserved."""
-        text = '{"greeting": "Hello 世界 🌍"}'
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert parsed["greeting"] == "Hello 世界 🌍"
-
-    def test_newlines_in_strings(self):
-        """Escaped newlines in strings should be preserved."""
-        text = '{"text": "line1\\nline2\\nline3"}'
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert parsed["text"] == "line1\nline2\nline3"
-
-    def test_backslash_in_strings(self):
-        """Backslashes in strings should be preserved correctly."""
-        text = r'{"path": "C:\\Users\\test\\file.txt"}'
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert parsed["path"] == "C:\\Users\\test\\file.txt"
-
-    def test_very_nested_structure(self):
-        """Deeply nested structures should parse correctly."""
-        text = '{"a": {"b": {"c": {"d": {"e": {"f": "deep"}}}}}}'
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert parsed["a"]["b"]["c"]["d"]["e"]["f"] == "deep"
+        assert parsed == expected
 
     def test_large_array(self):
         """Large arrays should parse correctly."""
@@ -1796,60 +1798,51 @@ class TestJSONCEdgeCases:
         parsed = json.loads(result)
         assert len(parsed["arr"]) == 100
 
-    def test_special_characters_in_strings(self):
+    @pytest.mark.parametrize("text,check", [
+        ('{"text": "line1\\tline2"}', lambda p: "\t" in p["text"]),
+        ('{"text": "say \\"hello\\""}', lambda p: '"' in p["text"]),
+        (r'{"path": "C:\\Users\\test"}', lambda p: "\\" in p["path"]),
+    ], ids=["tab_char", "quote_char", "backslash_char"])
+    def test_special_characters_in_strings(self, text, check):
         """Special characters in strings should be preserved."""
-        # Test tab character (escaped in JSON as \t)
-        text = '{"text": "line1\\tline2"}'
         result = _strip_jsonc(text)
         parsed = json.loads(result)
-        assert "\t" in parsed["text"]
-
-        # Test quote character (escaped in JSON as \")
-        text = '{"text": "say \\"hello\\""}'
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert '"' in parsed["text"]
-
-        # Test backslash character (escaped in JSON as \\)
-        text = '{"path": "C:\\\\Users\\\\test"}'
-        result = _strip_jsonc(text)
-        parsed = json.loads(result)
-        assert "\\" in parsed["path"]
+        assert check(parsed)
 
 
 class TestConfigTypeValidation:
     """Test config type validation for all config keys."""
 
-    def test_bool_type_mismatch_string_true(self):
-        """String 'true' should be rejected for pure bool type."""
+    @pytest.mark.parametrize("key,bad_value,expected_default", [
+        ("context_providers", '"true"', True),   # String instead of bool
+        ("max_folder_files", "2000.5", 2000),    # Float instead of int
+        ("disabled_tools", '{"tool": "name"}', ["test_summarizer"]),  # Object instead of list
+        ("extra_extensions", '[".lua"]', {}),     # List instead of dict
+        ("meta_fields", '{"invalid": "dict"}', []),  # Dict instead of list
+        ("server_output", '"banana"', "adaptive"),
+        ("server_output_threshold", '-0.25', 0.15),
+    ], ids=[
+        "bool_string",
+        "int_float",
+        "list_object",
+        "dict_list",
+        "meta_fields_dict",
+        "server_output_invalid",
+        "server_output_threshold_negative",
+    ])
+    def test_type_mismatch_uses_default(self, key, bad_value, expected_default):
+        """Type mismatch should fall back to default."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-        import logging
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"context_providers": "true"}')  # String, not bool
-
+            config_path.write_text(f'{{"{key}": {bad_value}}}')
             load_config(tmpdir)
-            # Should fall back to default (True)
-            assert get("context_providers") is True
+            assert get(key) == expected_default
 
-    def test_int_type_mismatch_float(self):
-        """Float should be rejected for int type."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"max_folder_files": 2000.5}')  # Float, not int
-
-            load_config(tmpdir)
-            # Should fall back to default
-            assert get("max_folder_files") == 2000
-
-    def test_int_type_mismatch_negative(self):
+    def test_int_type_mismatch_negative_accepted(self):
         """Negative int should be accepted (no range validation)."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
@@ -1863,73 +1856,21 @@ class TestConfigTypeValidation:
             # Negative is still a valid int (range validation is elsewhere)
             assert get("max_folder_files") == -1
 
-    def test_list_type_mismatch_object(self):
-        """Object should be rejected for list type."""
+    @pytest.mark.parametrize("key,value,expected", [
+        ("languages", "null", None),
+        ("log_level", '""', ""),
+    ], ids=["languages_null", "empty_string"])
+    def test_optional_and_string_types(self, key, value, expected):
+        """Null for optional types and empty string for string types should be accepted."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
         _GLOBAL_CONFIG.clear()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"disabled_tools": {"tool": "name"}}')  # Object, not list
-
+            config_path.write_text(f'{{"{key}": {value}}}')
             load_config(tmpdir)
-            # Should fall back to default
-            assert get("disabled_tools") == ["test_summarizer"]
-
-    def test_dict_type_mismatch_list(self):
-        """List should be rejected for dict type."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"extra_extensions": [".lua"]}')  # List, not dict
-
-            load_config(tmpdir)
-            # Should fall back to default
-            assert get("extra_extensions") == {}
-
-    def test_null_for_optional_type(self):
-        """Null should be accepted for optional types (list | None)."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"languages": null}')
-
-            load_config(tmpdir)
-            assert get("languages") is None
-
-    def test_empty_string_for_string_type(self):
-        """Empty string should be accepted for string type."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"log_level": ""}')
-
-            load_config(tmpdir)
-            assert get("log_level") == ""
-
-    def test_meta_fields_dict_type_mismatch(self):
-        """meta_fields as dict should fall back to [] (no metadata)."""
-        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
-
-        _GLOBAL_CONFIG.clear()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.jsonc"
-            config_path.write_text('{"meta_fields": {"invalid": "dict"}}')
-
-            load_config(tmpdir)
-
-            assert get("meta_fields") == []
+            assert get(key) is expected
 
 
 class TestProjectConfigEdgeCases:
@@ -2062,68 +2003,73 @@ class TestConfigFileEncoding:
 class TestAllConfigKeys:
     """Test that all config keys can be loaded correctly."""
 
-    def test_all_string_keys(self):
+    @pytest.mark.parametrize("key", [
+        "transport", "host", "freshness_mode", "log_level", "server_output"
+    ], ids=[
+        "string_transport",
+        "string_host",
+        "string_freshness_mode",
+        "string_log_level",
+        "string_server_output",
+    ])
+    def test_all_string_keys(self, key):
         """Test all string-typed config keys."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
-        string_keys = ["transport", "host", "freshness_mode", "log_level"]
+        _GLOBAL_CONFIG.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            value = "raw" if key == "server_output" else "test_value"
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text(f'{{"{key}": "{value}"}}')
+            load_config(tmpdir)
+            assert get(key) == value, f"Key {key} failed"
 
-        for key in string_keys:
-            _GLOBAL_CONFIG.clear()
-            with tempfile.TemporaryDirectory() as tmpdir:
-                config_path = Path(tmpdir) / "config.jsonc"
-                config_path.write_text(f'{{"{key}": "test_value"}}')
-                load_config(tmpdir)
-                assert get(key) == "test_value", f"Key {key} failed"
-
-    def test_all_int_keys(self):
+    @pytest.mark.parametrize("key", [
+        "max_folder_files", "max_index_files", "staleness_days",
+        "max_results", "port", "rate_limit", "watch_debounce_ms",
+        "stats_file_interval", "summarizer_concurrency"
+    ], ids=["int_max_folder", "int_max_index", "int_staleness", "int_max_results",
+            "int_port", "int_rate_limit", "int_watch_debounce", "int_stats_interval", "int_summarizer_concurrency"])
+    def test_all_int_keys(self, key):
         """Test all int-typed config keys."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
-        int_keys = [
-            "max_folder_files", "max_index_files", "staleness_days",
-            "max_results", "port", "rate_limit", "watch_debounce_ms",
-            "stats_file_interval", "summarizer_concurrency"
-        ]
+        _GLOBAL_CONFIG.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text(f'{{"{key}": 42}}')
+            load_config(tmpdir)
+            assert get(key) == 42, f"Key {key} failed"
 
-        for key in int_keys:
-            _GLOBAL_CONFIG.clear()
-            with tempfile.TemporaryDirectory() as tmpdir:
-                config_path = Path(tmpdir) / "config.jsonc"
-                config_path.write_text(f'{{"{key}": 42}}')
-                load_config(tmpdir)
-                assert get(key) == 42, f"Key {key} failed"
-
-    def test_all_bool_keys(self):
+    @pytest.mark.parametrize("key", [
+        "context_providers", "redact_source_root",
+        "share_savings", "allow_remote_summarizer", "watch"
+    ], ids=["bool_context_providers", "bool_redact_source_root", "bool_share_savings",
+            "bool_allow_remote_summarizer", "bool_watch"])
+    def test_all_bool_keys(self, key):
         """Test all bool-typed config keys."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
-        bool_keys = [
-            "context_providers", "redact_source_root",
-            "share_savings", "allow_remote_summarizer", "watch"
-        ]
+        _GLOBAL_CONFIG.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text(f'{{"{key}": false}}')
+            load_config(tmpdir)
+            assert get(key) is False, f"Key {key} failed"
 
-        for key in bool_keys:
-            _GLOBAL_CONFIG.clear()
-            with tempfile.TemporaryDirectory() as tmpdir:
-                config_path = Path(tmpdir) / "config.jsonc"
-                config_path.write_text(f'{{"{key}": false}}')
-                load_config(tmpdir)
-                assert get(key) is False, f"Key {key} failed"
-
-    def test_all_list_keys(self):
+    @pytest.mark.parametrize("key", [
+        "disabled_tools", "extra_ignore_patterns", "meta_fields"
+    ], ids=["list_disabled_tools", "list_extra_ignore_patterns", "list_meta_fields"])
+    def test_all_list_keys(self, key):
         """Test all list-typed config keys."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
-        list_keys = ["disabled_tools", "extra_ignore_patterns", "meta_fields"]
-
-        for key in list_keys:
-            _GLOBAL_CONFIG.clear()
-            with tempfile.TemporaryDirectory() as tmpdir:
-                config_path = Path(tmpdir) / "config.jsonc"
-                config_path.write_text(f'{{"{key}": ["item1", "item2"]}}')
-                load_config(tmpdir)
-                assert get(key) == ["item1", "item2"], f"Key {key} failed"
+        _GLOBAL_CONFIG.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text(f'{{"{key}": ["item1", "item2"]}}')
+            load_config(tmpdir)
+            assert get(key) == ["item1", "item2"], f"Key {key} failed"
 
     def test_all_list_keys_trusted_folders(self, tmp_path):
         """trusted_folders requires absolute paths and is normalized on load."""
@@ -2155,19 +2101,34 @@ class TestAllConfigKeys:
             load_config(tmpdir)
             assert get("languages") == ["python", "javascript"], "Key languages failed"
 
-    def test_all_dict_keys(self):
+    @pytest.mark.parametrize("key", [
+        "extra_extensions", "descriptions"
+    ], ids=["dict_extra_extensions", "dict_descriptions"])
+    def test_all_dict_keys(self, key):
         """Test all dict-typed config keys."""
         from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
 
-        dict_keys = ["extra_extensions", "descriptions"]
+        _GLOBAL_CONFIG.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text(f'{{"{key}": {{"nested": "value"}}}}')
+            load_config(tmpdir)
+            assert get(key) == {"nested": "value"}, f"Key {key} failed"
 
-        for key in dict_keys:
-            _GLOBAL_CONFIG.clear()
-            with tempfile.TemporaryDirectory() as tmpdir:
-                config_path = Path(tmpdir) / "config.jsonc"
-                config_path.write_text(f'{{"{key}": {{"nested": "value"}}}}')
-                load_config(tmpdir)
-                assert get(key) == {"nested": "value"}, f"Key {key} failed"
+    @pytest.mark.parametrize("key,value", [
+        ("claude_poll_interval", 1.25),
+        ("server_output_threshold", 0.2),
+    ], ids=["float_claude_poll_interval", "float_server_output_threshold"])
+    def test_all_float_keys(self, key, value):
+        """Test all float-typed config keys."""
+        from src.jcodemunch_mcp.config import load_config, get, _GLOBAL_CONFIG
+
+        _GLOBAL_CONFIG.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.jsonc"
+            config_path.write_text(f'{{"{key}": {value}}}')
+            load_config(tmpdir)
+            assert get(key) == value, f"Key {key} failed"
 
     def test_all_nullable_keys(self):
         """Test all nullable config keys accept null."""

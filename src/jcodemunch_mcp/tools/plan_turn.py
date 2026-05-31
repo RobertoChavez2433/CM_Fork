@@ -4,8 +4,7 @@ import heapq
 import time
 from typing import Optional
 
-from ..storage.sqlite_store import SQLiteIndexStore
-from ._utils import resolve_repo
+from ._utils import load_repo_index_or_error
 from .search_symbols import (
     _tokenize,
     _compute_bm25,
@@ -50,15 +49,10 @@ def plan_turn(
     if len(query) > 500:
         return {"error": f"Query too long ({len(query)} chars, max 500)"}
 
-    try:
-        owner, name = resolve_repo(repo, storage_path)
-    except ValueError as e:
-        return {"error": str(e)}
-
-    store = SQLiteIndexStore(base_path=storage_path)
-    index = store.load_index(owner, name)
-    if not index:
-        return {"error": f"Repository not indexed: {owner}/{name}"}
+    index, error, _status = load_repo_index_or_error(repo, storage_path)
+    if error:
+        return error
+    owner, name = index.owner, index.name
 
     # Get BM25 cache
     cache = index._bm25_cache
@@ -90,12 +84,12 @@ def plan_turn(
         candidates = index.symbols
 
     # Score and rank
-    heap: list[tuple[float, dict]] = []
+    heap: list[tuple[float, str, dict]] = []
     max_score = 0.0
     hits = 0
 
     for sym in candidates:
-        score = _bm25_score(sym, query_terms, idf, avgdl, centrality)
+        score = _bm25_score(sym, query_terms, idf, avgdl, centrality, raw_query=query)
         if score <= 0:
             continue
         hits += 1
@@ -111,12 +105,12 @@ def plan_turn(
         }
 
         if len(heap) < max_recommended:
-            heapq.heappush(heap, (score, entry))
+            heapq.heappush(heap, (score, entry["id"], entry))
         elif score > heap[0][0]:
-            heapq.heapreplace(heap, (score, entry))
+            heapq.heapreplace(heap, (score, entry["id"], entry))
 
     # Sort by score descending
-    recommended_symbols = [entry for score, entry in sorted(heap, key=lambda x: x[0], reverse=True)]
+    recommended_symbols = [entry for score, _, entry in sorted(heap, key=lambda x: x[0], reverse=True)]
 
     # Determine confidence (config-driven thresholds)
     try:
@@ -286,4 +280,18 @@ def plan_turn(
         result["budget_advisor"] = budget_advisor
     if confidence in ("low", "none"):
         result["action"] = "STOP_AND_REPORT_GAP"
+    from ..retrieval.confidence import attach_confidence as _attach_confidence
+    from ..retrieval.confidence import extract_ledger_features as _ledger_feats
+    from ..storage.token_tracker import record_ranking_event as _record_ranking_event
+    _attach_confidence(result, recommended_symbols)
+    _feat = _ledger_feats(recommended_symbols)
+    _record_ranking_event(
+        tool="plan_turn",
+        repo=f"{owner}/{name}",
+        query=query,
+        returned_ids=[r.get("id", r.get("symbol_id", "")) for r in recommended_symbols],
+        confidence=result["_meta"].get("confidence"),
+        semantic_used=False,
+        **_feat,
+    )
     return result

@@ -9,8 +9,12 @@ from collections import deque
 from typing import Optional
 
 from ..storage import IndexStore
-from ..parser.imports import resolve_specifier
-from ._utils import resolve_repo
+from ..parser.imports import (
+    build_re_export_maps,
+    expand_barrel_leaves,
+    resolve_specifier,
+)
+from ._utils import index_status_to_tool_error, resolve_repo
 from .package_registry import extract_root_package_from_specifier
 
 
@@ -18,16 +22,38 @@ def _build_adjacency(
     imports: dict, source_files: frozenset, alias_map: Optional[dict] = None,
     psr4_map: Optional[dict] = None,
 ) -> dict[str, list[str]]:
-    """Build forward adjacency {file: [files_it_imports]} from raw import data."""
+    """Build forward adjacency {file: [files_it_imports]} from raw import data.
+
+    v1.93.0+: when an import targets a TypeScript/JavaScript barrel file,
+    the importer is also credited with importing the leaf files re-exported
+    through that barrel.
+
+    v1.94.0+: barrel expansion is now per-name. Wildcard re-exports
+    (`export * from`) credit every leaf to anyone importing the barrel.
+    Selective re-exports (`export { Foo } from`) credit only the consumers
+    that actually import `Foo` from the barrel. Mixed barrels work too —
+    names not in the selective table fall back to the wildcard expansion.
+    """
+    wildcard_map, named_map = build_re_export_maps(
+        imports, source_files, alias_map, psr4_map,
+    )
+
     adj: dict[str, list[str]] = {}
     for src_file, file_imports in imports.items():
-        resolved = []
+        resolved: list[str] = []
         for imp in file_imports:
-            target = resolve_specifier(imp["specifier"], src_file, source_files, alias_map, psr4_map)
-            if target and target != src_file:
-                resolved.append(target)
+            direct = resolve_specifier(imp["specifier"], src_file, source_files, alias_map, psr4_map)
+            if not direct or direct == src_file:
+                continue
+            leaves = expand_barrel_leaves(
+                direct, imp.get("names", []), wildcard_map, named_map,
+            )
+            for leaf in leaves:
+                if leaf != src_file:
+                    resolved.append(leaf)
         if resolved:
             adj[src_file] = list(dict.fromkeys(resolved))  # deduplicate, preserve order
+
     return adj
 
 
@@ -100,7 +126,7 @@ def get_dependency_graph(
     store = IndexStore(base_path=storage_path)
     index = store.load_index(owner, name)
     if not index:
-        return {"error": f"Repository not indexed: {owner}/{name}"}
+        return index_status_to_tool_error(store.inspect_index(owner, name))
 
     if index.imports is None:
         return {
@@ -186,6 +212,16 @@ def get_dependency_graph(
             import logging as _logging
             _logging.getLogger(__name__).debug("cross_repo dependency graph failed", exc_info=True)
 
+    # Top-level convenience aliases for the queried file's depth-1 neighbors.
+    # Most consumers asking "what does file X import / who imports it?" want
+    # exactly this — the depth-1 outgoing/incoming sets. Keeping them as
+    # siblings of `edges` lets a parser consume the response without walking
+    # `neighbors[file][...]` and lets harvesters that look for a flat
+    # `imports: [...]` array (a near-universal convention) pick it up.
+    file_neighbors = neighbors.get(file, {})
+    imports_list = list(file_neighbors.get("imports", []))
+    importers_list = list(file_neighbors.get("imported_by", []))
+
     elapsed = (time.perf_counter() - start) * 1000
     result = {
         "repo": f"{owner}/{name}",
@@ -196,6 +232,8 @@ def get_dependency_graph(
         "edge_count": len(unique_edges),
         "nodes": node_list,
         "edges": unique_edges,
+        "imports": imports_list,
+        "importers": importers_list,
         "neighbors": neighbors,
         "_meta": {"timing_ms": round(elapsed, 1)},
     }

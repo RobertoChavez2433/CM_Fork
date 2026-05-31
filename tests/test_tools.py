@@ -1,6 +1,7 @@
 """Tests for tools module."""
 
 import json
+import os
 from pathlib import Path
 import pytest
 from unittest.mock import patch
@@ -27,6 +28,36 @@ def test_parse_github_url_with_git():
 def test_parse_github_url_short():
     """Test parsing owner/repo shorthand."""
     assert parse_github_url("owner/repo") == ("owner", "repo")
+
+
+def test_parse_github_url_trailing_slash():
+    assert parse_github_url("https://github.com/owner/repo/") == ("owner", "repo")
+
+
+def test_parse_github_url_git_suffix_with_trailing_slash():
+    assert parse_github_url("https://github.com/owner/repo.git/") == ("owner", "repo")
+
+
+def test_parse_github_url_ssh():
+    assert parse_github_url("git@github.com:owner/repo.git") == ("owner", "repo")
+    assert parse_github_url("git@github.com:owner/repo") == ("owner", "repo")
+
+
+def test_parse_github_url_bare_host():
+    assert parse_github_url("github.com/owner/repo") == ("owner", "repo")
+    assert parse_github_url("github.com/owner/repo.git") == ("owner", "repo")
+
+
+def test_parse_github_url_ssh_rejects_other_host():
+    with pytest.raises(ValueError, match="Unsupported host"):
+        parse_github_url("git@gitlab.com:owner/repo.git")
+
+
+def test_parse_github_url_empty():
+    with pytest.raises(ValueError, match="Empty"):
+        parse_github_url("")
+    with pytest.raises(ValueError, match="Empty"):
+        parse_github_url("   ")
 
 
 def test_should_skip_file():
@@ -902,6 +933,234 @@ class TestTrustedFolders:
         )
 
 
+class TestContainerDetection:
+    """Container environments should allow shallow paths like /workspace."""
+
+    def test_container_env_allows_shallow_path(self, tmp_path):
+        """When REMOTE_CONTAINERS is set, /workspace (2 parts) should be allowed."""
+        from jcodemunch_mcp.tools import index_folder as index_folder_module
+        from unittest.mock import patch
+
+        shallow_root = tmp_path / "ws"
+        shallow_root.mkdir()
+
+        with (
+            patch.object(
+                index_folder_module._config, "load_project_config", return_value=None
+            ),
+            patch.object(
+                index_folder_module._config,
+                "get",
+                side_effect=lambda key, default=None, repo=None: (
+                    [] if key == "trusted_folders" else default
+                ),
+            ),
+            patch(
+                "jcodemunch_mcp.tools.index_folder.Path.resolve",
+                return_value=_platform_path("/workspace"),
+            ),
+            patch("jcodemunch_mcp.tools.index_folder.Path.exists", return_value=True),
+            patch("jcodemunch_mcp.tools.index_folder.Path.is_dir", return_value=True),
+            patch.dict(os.environ, {"REMOTE_CONTAINERS": "true"}),
+        ):
+            result = index_folder_module.index_folder(
+                str(shallow_root),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+
+        # Should proceed past the guard (fail later with "No source files")
+        assert result.get("error") != "too broad to index safely"
+        warnings = result.get("warnings", [])
+        assert any("Container environment detected" in w for w in warnings)
+
+    def test_codespaces_env_allows_shallow_path(self, tmp_path):
+        """CODESPACES env var should also trigger container relaxation."""
+        from jcodemunch_mcp.tools import index_folder as index_folder_module
+        from unittest.mock import patch
+
+        shallow_root = tmp_path / "ws"
+        shallow_root.mkdir()
+
+        with (
+            patch.object(
+                index_folder_module._config, "load_project_config", return_value=None
+            ),
+            patch.object(
+                index_folder_module._config,
+                "get",
+                side_effect=lambda key, default=None, repo=None: (
+                    [] if key == "trusted_folders" else default
+                ),
+            ),
+            patch(
+                "jcodemunch_mcp.tools.index_folder.Path.resolve",
+                return_value=_platform_path("/workspaces/myrepo"),
+            ),
+            patch("jcodemunch_mcp.tools.index_folder.Path.exists", return_value=True),
+            patch("jcodemunch_mcp.tools.index_folder.Path.is_dir", return_value=True),
+            patch.dict(os.environ, {"CODESPACES": "true"}),
+        ):
+            result = index_folder_module.index_folder(
+                str(shallow_root),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+
+        # /workspaces/myrepo has 3 parts, so no container warning needed
+        assert "too broad" not in result.get("error", "")
+
+    def test_container_still_rejects_bare_root(self, tmp_path):
+        """Even in a container, bare '/' (1 part) should be rejected."""
+        from jcodemunch_mcp.tools import index_folder as index_folder_module
+        from unittest.mock import patch
+
+        shallow_root = tmp_path / "rt"
+        shallow_root.mkdir()
+
+        with (
+            patch.object(
+                index_folder_module._config, "load_project_config", return_value=None
+            ),
+            patch.object(
+                index_folder_module._config,
+                "get",
+                side_effect=lambda key, default=None, repo=None: (
+                    [] if key == "trusted_folders" else default
+                ),
+            ),
+            patch(
+                "jcodemunch_mcp.tools.index_folder.Path.resolve",
+                return_value=_platform_path("/"),
+            ),
+            patch("jcodemunch_mcp.tools.index_folder.Path.exists", return_value=True),
+            patch("jcodemunch_mcp.tools.index_folder.Path.is_dir", return_value=True),
+            patch.dict(os.environ, {"REMOTE_CONTAINERS": "true"}),
+        ):
+            result = index_folder_module.index_folder(
+                str(shallow_root),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+
+        assert result["success"] is False
+        assert "too broad to index safely" in result["error"]
+
+    def test_no_container_env_still_rejects_shallow(self, tmp_path):
+        """Without container signals, shallow paths are still rejected."""
+        from jcodemunch_mcp.tools import index_folder as index_folder_module
+        from unittest.mock import patch
+
+        shallow_root = tmp_path / "ws"
+        shallow_root.mkdir()
+
+        # Ensure no container env vars are set
+        env_clean = {
+            k: v for k, v in os.environ.items()
+            if k not in ("REMOTE_CONTAINERS", "CODESPACES", "container")
+        }
+
+        with (
+            patch.object(
+                index_folder_module._config, "load_project_config", return_value=None
+            ),
+            patch.object(
+                index_folder_module._config,
+                "get",
+                side_effect=lambda key, default=None, repo=None: (
+                    [] if key == "trusted_folders" else default
+                ),
+            ),
+            patch(
+                "jcodemunch_mcp.tools.index_folder.Path.resolve",
+                return_value=_platform_path("/workspace"),
+            ),
+            patch("jcodemunch_mcp.tools.index_folder.Path.exists", return_value=True),
+            patch("jcodemunch_mcp.tools.index_folder.Path.is_dir", return_value=True),
+            patch.dict(os.environ, env_clean, clear=True),
+        ):
+            result = index_folder_module.index_folder(
+                str(shallow_root),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+
+        assert result["success"] is False
+        assert "too broad to index safely" in result["error"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UNC path semantics only")
+class TestWindowsUNCPathSafety:
+    """Windows UNC roots should be treated as server/share plus descendants."""
+
+    def test_unc_repo_at_share_child_is_not_too_broad(self, tmp_path):
+        from jcodemunch_mcp.tools import index_folder as index_folder_module
+
+        unc_repo = Path(r"\\server\share\repo")
+
+        with (
+            patch.object(
+                index_folder_module._config, "load_project_config", return_value=None
+            ),
+            patch.object(
+                index_folder_module._config,
+                "get",
+                side_effect=lambda key, default=None, repo=None: (
+                    [] if key == "trusted_folders" else default
+                ),
+            ),
+            patch(
+                "jcodemunch_mcp.tools.index_folder.Path.resolve",
+                return_value=unc_repo,
+            ),
+            patch("jcodemunch_mcp.tools.index_folder.Path.exists", return_value=True),
+            patch("jcodemunch_mcp.tools.index_folder.Path.is_dir", return_value=True),
+            patch.object(
+                index_folder_module, "discover_local_files", return_value=([], [], {})
+            ),
+        ):
+            result = index_folder_module.index_folder(
+                str(tmp_path / "repo"),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+
+        assert "too broad" not in result.get("error", "")
+        assert result["error"] == "No source files found"
+
+    def test_unc_share_root_remains_too_broad(self, tmp_path):
+        from jcodemunch_mcp.tools import index_folder as index_folder_module
+
+        unc_share_root = Path(r"\\server\share")
+
+        with (
+            patch.object(
+                index_folder_module._config, "load_project_config", return_value=None
+            ),
+            patch.object(
+                index_folder_module._config,
+                "get",
+                side_effect=lambda key, default=None, repo=None: (
+                    [] if key == "trusted_folders" else default
+                ),
+            ),
+            patch(
+                "jcodemunch_mcp.tools.index_folder.Path.resolve",
+                return_value=unc_share_root,
+            ),
+            patch("jcodemunch_mcp.tools.index_folder.Path.exists", return_value=True),
+            patch("jcodemunch_mcp.tools.index_folder.Path.is_dir", return_value=True),
+        ):
+            result = index_folder_module.index_folder(
+                str(tmp_path / "share"),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+
+        assert result["success"] is False
+        assert "too broad to index safely" in result["error"]
+
+
 class TestIndexFolderGitignoreWarning:
     """index_folder should warn when no root .gitignore exists and file count is large."""
 
@@ -968,3 +1227,40 @@ class TestIndexFolderGitignoreWarning:
         msg = gitignore_warnings[0]
         assert "500" in msg or "file" in msg.lower()
         assert ".gitignore" in msg
+
+    def test_project_config_override_threshold_suppresses_warning(self, tmp_path):
+        """Issue #301 audit: gitignore_warn_threshold honors .jcodemunch.jsonc.
+
+        A project setting the threshold above the file count should suppress
+        the warning, proving the project-config override threads through to
+        the index_folder.py call site (not just to global config).
+        """
+        from jcodemunch_mcp.tools.index_folder import index_folder
+        from jcodemunch_mcp import config as config_module
+
+        repo_dir = tmp_path / "monorepo"
+        repo_dir.mkdir()
+        for i in range(500):
+            (repo_dir / f"file_{i}.py").write_text(f"# file {i}\n")
+
+        repo_key = str(repo_dir.resolve())
+        orig_project = config_module._PROJECT_CONFIGS.copy()
+        config_module._PROJECT_CONFIGS.clear()
+        try:
+            config_module._PROJECT_CONFIGS[repo_key] = {
+                "gitignore_warn_threshold": 10_000,  # well above 500
+            }
+            result = index_folder(
+                str(repo_dir),
+                use_ai_summaries=False,
+                storage_path=str(tmp_path / "store"),
+            )
+            warnings = result.get("warnings", [])
+            assert not any("No .gitignore" in w for w in warnings), (
+                "Project-level gitignore_warn_threshold=10000 should have "
+                "suppressed the warning at 500 files. If this fires, the "
+                "fix at index_folder.py:1321 was reverted (issue #301)."
+            )
+        finally:
+            config_module._PROJECT_CONFIGS.clear()
+            config_module._PROJECT_CONFIGS.update(orig_project)

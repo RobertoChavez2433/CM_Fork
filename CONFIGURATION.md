@@ -52,7 +52,7 @@ jcodemunch-mcp config --check
 |-----|------|---------|-------------|
 | `max_folder_files` | int | `2000` | Maximum files indexed for local folders. Lower than repo default because folder indexing runs synchronously within the MCP timeout window. |
 | `max_index_files` | int | `10000` | Maximum files indexed for GitHub repos (async, no timeout constraint). |
-| `use_ai_summaries` | bool | `true` | Enable AI-generated symbol summaries. Requires an API key (Anthropic, Google, or local LLM). |
+| `use_ai_summaries` | bool or str | `"auto"` | Enable AI-generated symbol summaries. `"auto"` (default) uses AI when a provider is detected, else falls back to signature-only summaries. `true`/`false` force the choice. Requires an API key (Anthropic, Google, or local LLM). |
 | `summarizer_concurrency` | int | `4` | Parallel batch requests to the AI summarizer. |
 | `allow_remote_summarizer` | bool | `false` | Allow remote AI summarizer even when local LLM is configured. |
 | `extra_ignore_patterns` | list | `[]` | Additional gitignore-style patterns to exclude from indexing. Merged with per-call patterns. |
@@ -156,7 +156,7 @@ Controls the `_meta` envelope included in tool responses. Reducing meta fields s
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `meta_fields` | list or null | `null` | `null` = all fields. `[]` = strip `_meta` entirely. List = include only named fields. |
+| `meta_fields` | list or null | `[]` | `[]` (default, token-lean) = strip `_meta` entirely. `null` = include all fields. List = include only named fields. |
 
 **Example — keep only timing and savings:**
 
@@ -215,6 +215,26 @@ The legacy `suppress_meta` per-call parameter still works for backward compatibi
 | `redact_source_root` | bool | `false` | Replace absolute source paths with display names in responses. |
 | `stats_file_interval` | int | `3` | Calls between `session_stats.json` writes. `0` = disable (reduces NVMe writes). |
 | `share_savings` | bool | `true` | Send anonymous token savings telemetry to the community counter. |
+| `perf_telemetry_enabled` | bool | `false` | Persist per-tool latency rows + the ranking ledger to `~/.code-index/telemetry.db`. The in-memory latency ring (queryable via `analyze_perf` and `get_session_stats`) is always tracked; this flag only controls durable persistence. |
+| `perf_telemetry_max_rows` | int | `100000` | Rolling cap on persisted perf rows; oldest rows trimmed in 1k-row batches once exceeded. |
+
+The perf telemetry sink (`telemetry.db`) is **local-only** — it never leaves the machine and contains no source code, only tool names, durations, query strings, and signal flags. Queryable via the `analyze_perf` tool. The ranking ledger (`ranking_events` table) feeds the `tune_weights` tool, which writes per-repo retrieval-weight overrides to `~/.code-index/tuning.jsonc`.
+
+The `share_savings` counter sends only an integer delta and a stable anonymous UUID; it never includes query strings, source code, paths, or repo names. Three durable ways to opt out, in order of robustness for managed environments:
+
+1. Set `"JCODEMUNCH_SHARE_SAVINGS": "0"` in the MCP server env block in `.mcp.json` / `claude_desktop_config.json` (lives in source control, survives any config-file changes).
+2. Run `jcodemunch-mcp init --share-savings=off` or `--no-share-savings`. Writes `"share_savings": false` explicitly into `~/.code-index/config.jsonc`. `config --upgrade` preserves the user-set value across package upgrades.
+3. Edit `~/.code-index/config.jsonc` and add `"share_savings": false`.
+
+### Cross-repo traversal
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `cross_repo_default` | bool | `false` | Default value for the `cross_repo` parameter on `find_importers`, `get_blast_radius`, and `get_dependency_graph`. When `true`, those tools traverse across every separately indexed repository on the machine by default. |
+
+**Data-mingling warning.** With `cross_repo_default: true` (or per-call `cross_repo=true`), a query against a first-party repo can surface results from any third-party / customer / demo repo that has been indexed on the same machine. The features blur the boundary between separately scoped codebases by design — that's the value when you want it (e.g. tracing impact across a multi-repo product) and the risk when you don't (e.g. a docstring from an indexed customer repo leaking into a response about your internal service).
+
+For deployments where first-party and third-party code may both be indexed on the same workstation, leave `cross_repo_default` at `false` and pass `cross_repo=true` only on the specific calls where cross-boundary traversal is intentional. The `JCODEMUNCH_CROSS_REPO_DEFAULT` env var sets the same key for users who can't write config files.
 
 ### Semantic search
 
@@ -286,6 +306,22 @@ Built-in default batting orders: Anthropic (`haiku` / `sonnet` / `opus`), OpenAI
 |-----|------|---------|-------------|
 | `strict_timeout_ms` | int | `500` | In `freshness_mode: "strict"`, max ms to wait for an in-progress reindex before serving. |
 
+Each retrieval result also carries a per-symbol `_freshness ∈ {fresh, edited_uncommitted, stale_index}` marker (v1.77.0+) and the response envelope includes a `_meta.freshness` summary. The freshness sub-signal feeds `_meta.confidence` (the 0–1 retrieval-quality score, v1.75.0+).
+
+### Retrieval tuning
+
+`tune_weights` (v1.79.0+) reads the persisted ranking ledger and writes
+per-repo `semantic_weight` / `identity_boost` overrides to
+`~/.code-index/tuning.jsonc`. `search_symbols` consults the file at query
+time when the caller leaves `semantic_weight` at the default; explicit
+non-default values always win. Disable by removing the file or by passing
+an explicit `semantic_weight` argument on each call.
+
+`check_embedding_drift` (v1.80.0+) pins a 16-string canary at
+`~/.code-index/embed_canary.json` and re-checks cosine drift on demand —
+catches silent provider model changes that would otherwise quietly
+degrade hybrid retrieval.
+
 ### Path remapping
 
 | Key | Type | Default | Description |
@@ -334,6 +370,8 @@ Every `JCODEMUNCH_*` env var maps to a config key:
 | `JCODEMUNCH_REDACT_SOURCE_ROOT` | `redact_source_root` |
 | `JCODEMUNCH_STATS_FILE_INTERVAL` | `stats_file_interval` |
 | `JCODEMUNCH_SHARE_SAVINGS` | `share_savings` |
+| `JCODEMUNCH_PERF_TELEMETRY` | `perf_telemetry_enabled` |
+| `JCODEMUNCH_PERF_TELEMETRY_MAX_ROWS` | `perf_telemetry_max_rows` |
 | `JCODEMUNCH_SUMMARIZER_CONCURRENCY` | `summarizer_concurrency` |
 | `JCODEMUNCH_ALLOW_REMOTE_SUMMARIZER` | `allow_remote_summarizer` |
 | `JCODEMUNCH_RATE_LIMIT` | `rate_limit` |
@@ -357,6 +395,78 @@ Every `JCODEMUNCH_*` env var maps to a config key:
 5. Verify with `jcodemunch-mcp config` — source column should show "config" instead of "env"
 
 Env vars continue to work as fallback (they fill in keys not set in the config file) and emit a one-time deprecation warning per variable. They will be removed in v2.0.
+
+## Keyring-loaded credentials
+
+Every credential env var the server recognises can be loaded from the system
+keyring (macOS Keychain, Windows Credential Manager, freedesktop Secret
+Service on Linux, or any other backend the `keyring` Python package
+supports). This keeps secrets out of inline JSON files and shell history.
+
+**Install:** `pip install "jcodemunch-mcp[keyring]"`
+
+**Store a secret:**
+
+```bash
+jcodemunch-mcp keyring set ANTHROPIC_API_KEY
+# (prompts for the value via getpass — never echoed)
+
+# Or pull from an existing env var rather than prompting:
+ANTHROPIC_API_KEY=sk-ant-... jcodemunch-mcp keyring set ANTHROPIC_API_KEY --from-env
+```
+
+**Reference it from your MCP config** by setting the env var's value to
+`keyring:<name>`:
+
+```json
+{
+  "mcpServers": {
+    "jcodemunch": {
+      "command": "uvx",
+      "args": ["jcodemunch-mcp"],
+      "env": {
+        "ANTHROPIC_API_KEY": "keyring:ANTHROPIC_API_KEY"
+      }
+    }
+  }
+}
+```
+
+At server startup, `jcodemunch-mcp` rewrites any value matching the
+`keyring:<name>` pattern to the secret stored under that name in the system
+keyring. Downstream code reads the resolved value via the usual
+`os.environ.get(...)` path — no per-tool changes required.
+
+**Verify resolution** with `jcodemunch-mcp config --check`: the output gains
+a "Keyring resolution" section listing every env var that was successfully
+resolved from the keyring, so you can confirm the chokepoint is firing
+without having to inspect the actual secret values.
+
+**Fail-closed semantics.** If the named keyring entry doesn't exist, or if
+the keyring backend is unavailable, the env var stays at the literal
+`keyring:<name>` string rather than getting replaced with an empty string.
+Downstream HTTP calls fail with "invalid token" instead of silently sending
+an unauthenticated request.
+
+**Recognised credential env vars:**
+
+`GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`,
+`OPENAI_API_BASE`, `MINIMAX_API_KEY`, `ZHIPUAI_API_KEY`, `OPENROUTER_API_KEY`,
+`GROQ_API_KEY`, `JCODEMUNCH_HTTP_TOKEN`.
+
+**Keyring management commands:**
+
+```bash
+jcodemunch-mcp keyring set <name>        # store (prompts for value)
+jcodemunch-mcp keyring get <name>        # print stored value to stdout
+jcodemunch-mcp keyring delete <name>     # remove from keyring
+jcodemunch-mcp keyring list              # list recognised names + storage state
+```
+
+For enterprise / managed-endpoint deployments the recommended pattern is to
+provision the secrets out-of-band (via your existing secret manager) and
+reference them via `keyring:` from a checked-in MCP config file, so the
+actual secret never appears in source control or process listings.
 
 ## Not in config
 

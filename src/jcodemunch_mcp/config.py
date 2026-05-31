@@ -33,8 +33,16 @@ ENV_VAR_MAPPING = {
     "JCODEMUNCH_EXTRA_EXTENSIONS": "extra_extensions",
     "JCODEMUNCH_CONTEXT_PROVIDERS": "context_providers",
     "JCODEMUNCH_REDACT_SOURCE_ROOT": "redact_source_root",
+    "JCODEMUNCH_GIT_ROOT_IDENTITY": "git_root_identity",
+    "JCODEMUNCH_GIT_BLAME_ENABLED": "git_blame_enabled",
     "JCODEMUNCH_STATS_FILE_INTERVAL": "stats_file_interval",
     "JCODEMUNCH_SHARE_SAVINGS": "share_savings",
+    "JCODEMUNCH_PERF_TELEMETRY": "perf_telemetry_enabled",
+    "JCODEMUNCH_PERF_TELEMETRY_MAX_ROWS": "perf_telemetry_max_rows",
+    "JCODEMUNCH_RUNTIME_MAX_ROWS": "runtime_max_rows",
+    "JCODEMUNCH_RUNTIME_REDACT": "runtime_redact_enabled",
+    "JCODEMUNCH_RUNTIME_INGEST_ENABLED": "runtime_ingest_enabled",
+    "JCODEMUNCH_RUNTIME_INGEST_MAX_BODY_BYTES": "runtime_ingest_max_body_bytes",
     "JCODEMUNCH_SUMMARIZER_CONCURRENCY": "summarizer_concurrency",
     "JCODEMUNCH_SUMMARIZER_MAX_FAILURES": "summarizer_max_failures",
     "JCODEMUNCH_ALLOW_REMOTE_SUMMARIZER": "allow_remote_summarizer",
@@ -59,7 +67,24 @@ ENV_VAR_MAPPING = {
     "JCODEMUNCH_PATH_MAP": "path_map",
     "JCODEMUNCH_TRUSTED_FOLDERS_ENV": "trusted_folders",
     "JCODEMUNCH_CROSS_REPO_DEFAULT": "cross_repo_default",
+    "JCODEMUNCH_DEFAULT_FORMAT": "server_output",
+    "JCODEMUNCH_ENCODING_THRESHOLD": "server_output_threshold",
 }
+
+_SERVER_OUTPUT_ALIASES = {
+    "raw": "raw",
+    "encoded": "encoded",
+    "adaptive": "adaptive",
+    # Legacy aliases kept for backward compatibility.
+    "json": "raw",
+    "compact": "encoded",
+    "auto": "adaptive",
+}
+
+
+def _normalize_server_output(value: str) -> str | None:
+    """Normalize server_output/format aliases to canonical config values."""
+    return _SERVER_OUTPUT_ALIASES.get(value.strip().lower())
 
 
 def _global_config_path() -> Path:
@@ -268,7 +293,70 @@ DEFAULTS = {
     "meta_fields": [],  # [] = no _meta (token-efficient; set null in config for all fields)
     "languages": None,  # None = all languages
     "languages_adaptive": False,
+    "tool_profile": "full",  # "core", "standard", or "full"
+    "tool_tier_bundles": {
+        "core": [
+            "index_repo", "index_folder", "index_file",
+            "list_repos", "resolve_repo",
+            "get_repo_outline", "get_file_tree", "get_file_outline",
+            "search_symbols", "get_symbol_source", "get_file_content",
+            "search_text", "get_context_bundle", "get_ranked_context",
+            "assemble_task_context",
+            "find_importers", "find_references",
+        ],
+        "standard": [
+            # core ∪ these additional tools
+            "index_repo", "index_folder", "index_file",
+            "list_repos", "resolve_repo",
+            "get_repo_outline", "get_file_tree", "get_file_outline",
+            "search_symbols", "get_symbol_source", "get_file_content",
+            "search_text", "get_context_bundle", "get_ranked_context",
+            "assemble_task_context",
+            "find_importers", "find_references",
+            "summarize_repo", "embed_repo", "suggest_queries",
+            "search_columns", "check_references",
+            "get_dependency_graph", "get_class_hierarchy",
+            "get_related_symbols", "get_call_hierarchy",
+            "get_blast_radius", "check_rename_safe", "check_delete_safe", "check_edit_safe",
+            "find_implementations",
+            "get_impact_preview", "get_changed_symbols",
+            "get_symbol_diff", "get_symbol_provenance",
+            "get_pr_risk_profile", "get_symbol_complexity",
+            "get_churn_rate", "get_hotspots",
+            "get_symbol_importance", "get_repo_map", "find_dead_code",
+            "get_dead_code_v2", "get_untested_symbols", "find_similar_symbols",
+            "get_repo_health", "search_ast", "winnow_symbols",
+            "get_dependency_cycles", "get_coupling_metrics",
+            "get_layer_violations", "get_cross_repo_map", "get_group_contracts",
+            "get_tectonic_map", "get_signal_chains", "render_diagram",
+            "get_project_intel", "list_workspaces", "invalidate_cache", "get_watch_status",
+            "analyze_perf", "tune_weights", "check_embedding_drift",
+            "digest", "diff_health_radar", "get_file_risk",
+            "import_runtime_signal", "get_runtime_coverage",
+            "find_hot_paths", "find_unused_paths", "get_redaction_log",
+        ],
+    },
+    "model_tier_map": {
+        "claude-opus": "full",
+        "claude-sonnet": "standard",
+        "claude-haiku": "core",
+        "gpt-4o": "standard",
+        "gpt-5": "full",
+        "o1": "full",
+        "llama": "core",
+        "*": "full",
+    },
+    "adaptive_tiering": False,
+    "compact_schemas": False,
+    "server_output": "adaptive",  # "raw", "encoded", or "adaptive"
+    "server_output_threshold": 0.15,  # Minimum savings ratio for adaptive mode
     "disabled_tools": ["test_summarizer"],
+    # When True, `disabled_tools` may include `set_tool_tier` and
+    # `announce_model`. Default False keeps the in-session tier-switch
+    # safety net intact; opt-in is for users who want to claw back two
+    # tool slots (e.g. against Antigravity's 50-tool cap) and accept that
+    # they cannot switch tiers mid-session. Issue #299, requested by @kecsap.
+    "allow_disabling_tier_controls": False,
     "descriptions": {},
     "transport": "stdio",
     "host": "127.0.0.1",
@@ -291,14 +379,24 @@ DEFAULTS = {
     "log_level": "WARNING",
     "log_file": None,
     "redact_source_root": False,
+    "git_root_identity": True,
+    "git_blame_enabled": True,
     "stats_file_interval": 3,
     "share_savings": True,
+    "perf_telemetry_enabled": False,
+    "perf_telemetry_max_rows": 100_000,
+    "runtime_max_rows": 100_000,
+    "runtime_redact_enabled": True,
+    "runtime_ingest_enabled": False,
+    "runtime_ingest_max_body_bytes": 5_242_880,  # 5 MB
     "summarizer_concurrency": 4,
     "summarizer_max_failures": 3,
     "allow_remote_summarizer": False,
     "path_map": "",
     "cross_repo_default": False,
     "discovery_hint": True,
+    "cache_mode": "full",
+    "summarize_from_docstrings": True,
     # Session-aware routing (Feature 6)
     "negative_evidence_threshold": 0.5,
     "search_result_cache_max": 128,
@@ -314,6 +412,9 @@ DEFAULTS = {
     "agent_selector": {},
     # LSP enrichment
     "enrichment": {},
+    # Mermaid Viewer
+    "render_diagram_viewer_enabled": False,
+    "mermaid_viewer_path": "",
 }
 
 CONFIG_TYPES = {
@@ -334,7 +435,15 @@ CONFIG_TYPES = {
     "meta_fields": (list, type(None)),
     "languages": (list, type(None)),
     "languages_adaptive": bool,
+    "tool_profile": str,
+    "tool_tier_bundles": dict,
+    "model_tier_map": dict,
+    "adaptive_tiering": bool,
+    "compact_schemas": bool,
+    "server_output": str,
+    "server_output_threshold": float,
     "disabled_tools": list,
+    "allow_disabling_tier_controls": bool,
     "descriptions": dict,
     "transport": str,
     "host": str,
@@ -357,14 +466,24 @@ CONFIG_TYPES = {
     "log_level": str,
     "log_file": (str, type(None)),
     "redact_source_root": bool,
+    "git_root_identity": bool,
+    "git_blame_enabled": bool,
     "stats_file_interval": int,
     "share_savings": bool,
+    "perf_telemetry_enabled": bool,
+    "perf_telemetry_max_rows": int,
+    "runtime_max_rows": int,
+    "runtime_redact_enabled": bool,
+    "runtime_ingest_enabled": bool,
+    "runtime_ingest_max_body_bytes": int,
     "summarizer_concurrency": int,
     "summarizer_max_failures": int,
     "allow_remote_summarizer": bool,
     "path_map": str,
     "cross_repo_default": bool,
     "discovery_hint": bool,
+    "cache_mode": str,
+    "summarize_from_docstrings": bool,
     "version": str,
     "architecture": dict,
     # Session-aware routing
@@ -380,6 +499,8 @@ CONFIG_TYPES = {
     "session_max_queries": int,
     "agent_selector": dict,
     "enrichment": dict,
+    "render_diagram_viewer_enabled": bool,
+    "mermaid_viewer_path": str,
 }
 
 
@@ -493,6 +614,10 @@ def _validate_type(key: str, value: Any, expected_type: type | tuple) -> bool:
         if isinstance(value, str):
             return value.lower() in {"true", "false", "auto"}
         return False
+    if key == "server_output":
+        return isinstance(value, str) and _normalize_server_output(value) is not None
+    if key == "server_output_threshold":
+        return isinstance(value, (int, float)) and 0.0 <= float(value) <= 1.0
     if isinstance(expected_type, tuple):
         return isinstance(value, expected_type)
     return isinstance(value, expected_type)
@@ -557,6 +682,10 @@ def load_config(storage_path: str | None = None) -> None:
                                     )
 
                             _GLOBAL_CONFIG[key] = list(valid_folders)
+                        elif key == "server_output" and isinstance(value, str):
+                            normalized = _normalize_server_output(value)
+                            if normalized is not None:
+                                _GLOBAL_CONFIG[key] = normalized
                         else:
                             _GLOBAL_CONFIG[key] = value
                         _explicit_keys.add(key)  # Track explicitly set keys
@@ -589,6 +718,8 @@ def _parse_env_value(value: str, expected_type: type | tuple, key: str | None = 
     # generic bool parsing would coerce "auto" to False.
     if key == "use_ai_summaries":
         return value.strip().lower()
+    if key == "server_output":
+        return _normalize_server_output(value)
     try:
         if isinstance(expected_type, tuple):
             for t in expected_type:
@@ -811,6 +942,10 @@ def load_project_config(source_root: str) -> None:
                                         )
                                     valid_folders.add(expanded_folder)
                                 merged[key] = list(valid_folders)
+                            elif key == "server_output" and isinstance(value, str):
+                                normalized = _normalize_server_output(value)
+                                if normalized is not None:
+                                    merged[key] = normalized
                             else:
                                 merged[key] = value
                         else:
@@ -1071,6 +1206,62 @@ def _update_version_field(content: str, version: str, config_path: "Path | None"
     return updated
 
 
+def set_bool_key(content: str, key: str, value: bool) -> str:
+    """Set a boolean key in JSONC config content to an explicit active value.
+
+    Handles three input shapes:
+    - Commented template form:  ``  // "key": true,`` → ``  "key": <value>,``
+    - Existing active form:     ``  "key": false,``   → ``  "key": <value>,``
+    - Key entirely absent:      appended as ``  "key": <value>,`` before the closing brace
+
+    Indent and trailing comma are preserved. The trailing comma is always emitted because
+    JSONC permits it even on the last key in a block.
+
+    The match is anchored on a line where the only non-whitespace content before the key
+    is an optional ``//`` comment marker. Keys nested inside comment paragraphs that happen
+    to contain the text are not touched.
+    """
+    import re
+
+    new_literal = "true" if value else "false"
+    pattern = re.compile(
+        r'^(?P<indent>[ \t]*)(?://[ \t]*)?"' + re.escape(key) + r'"[ \t]*:[ \t]*(?:true|false)[ \t]*,?[ \t]*$',
+        re.MULTILINE,
+    )
+
+    if pattern.search(content):
+        return pattern.sub(rf'\g<indent>"{key}": {new_literal},', content, count=1)
+
+    # Key absent — inject before the closing brace.
+    return _inject_blocks_before_closing_brace(content, [f'  "{key}": {new_literal},'])
+
+
+def apply_share_savings(value: bool, storage_path: "Path | str | None" = None) -> "Path":
+    """Apply an explicit share_savings setting to the user's config.jsonc.
+
+    Creates the config from the current template if it doesn't exist yet, then sets
+    ``share_savings`` to the explicit value. Returns the path written to.
+
+    Used by ``jcodemunch-mcp init --share-savings=on|off`` and
+    ``jcodemunch-mcp install <agent> --share-savings=on|off`` to give users a durable
+    opt-out (or opt-in) lever that survives package upgrades.
+    """
+    if storage_path is None:
+        config_path = _global_config_path()
+    else:
+        config_path = Path(storage_path) / "config.jsonc"
+
+    if not config_path.exists():
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(generate_template(), encoding="utf-8")
+
+    content = config_path.read_text(encoding="utf-8")
+    updated = set_bool_key(content, "share_savings", value)
+    if updated != content:
+        config_path.write_text(updated, encoding="utf-8")
+    return config_path
+
+
 def _inject_blocks_before_closing_brace(content: str, blocks: list[str]) -> str:
     """Insert text blocks before the final closing } of a JSONC file.
 
@@ -1117,40 +1308,89 @@ def generate_template() -> str:
     # All available tools (for disabled_tools reference) - sorted alphabetically
     # Removed: wait_for_fresh (v1.12.0 - check_freshness and wait_for_fresh tools removed)
     all_tools = sorted([
+        "analyze_perf",
+        "announce_model",
+        "audit_agent_config",
+        "check_embedding_drift",
+        "tune_weights",
+        "check_delete_safe",
+        "check_edit_safe",
         "check_references",
+        "check_rename_safe",
+        "diff_health_radar",
+        "digest",
         "embed_repo",
         "find_dead_code",
+        "find_implementations",
+        "find_hot_paths",
         "find_importers",
         "find_references",
+        "find_unused_paths",
         "get_blast_radius",
+        "get_call_hierarchy",
         "get_changed_symbols",
+        "get_churn_rate",
         "get_class_hierarchy",
         "get_context_bundle",
+        "get_coupling_metrics",
+        "get_cross_repo_map",
+        "get_group_contracts",
+        "get_dead_code_v2",
+        "get_dependency_cycles",
         "get_dependency_graph",
+        "get_extraction_candidates",
         "get_file_content",
         "get_file_outline",
+        "get_file_risk",
         "get_file_tree",
+        "get_hotspots",
+        "get_impact_preview",
+        "get_layer_violations",
+        "get_pr_risk_profile",
+        "get_project_intel",
         "get_ranked_context",
+        "assemble_task_context",
+        "get_redaction_log",
         "get_related_symbols",
+        "get_repo_health",
         "get_repo_outline",
+        "get_runtime_coverage",
+        "get_session_context",
+        "get_session_snapshot",
         "get_session_stats",
+        "get_signal_chains",
+        "get_symbol_complexity",
         "get_symbol_diff",
         "get_symbol_importance",
+        "get_repo_map",
+        "find_similar_symbols",
+        "get_symbol_provenance",
         "get_symbol_source",
+        "get_tectonic_map",
+        "get_untested_symbols",
+        "get_watch_status",
+        "import_runtime_signal",
         "index_file",
         "index_folder",
         "index_repo",
         "invalidate_cache",
+        "jcodemunch_guide",
         "list_repos",
+        "list_workspaces",
+        "plan_refactoring",
+        "plan_turn",
+        "register_edit",
+        "render_diagram",
         "resolve_repo",
+        "search_ast",
         "search_columns",
         "search_symbols",
         "search_text",
+        "set_tool_tier",
         "suggest_queries",
+        "summarize_repo",
         "test_summarizer",
-        "plan_turn",
-        "register_edit",
-        "get_session_context",
+        "winnow_symbols",
     ])
     tools_str = "\n  // ".join(f'"{t}",' for t in all_tools)
 
@@ -1234,6 +1474,32 @@ def generate_template() -> str:
   //   Enable context providers for enhanced AI summarization.
   //   Set false to disable (faster indexing, less context).
 
+  // "identity_mode": "git",
+  //   How index_folder derives the repo identifier for a local path.
+  //   Existing indexes keep their current identity regardless of this
+  //   setting — this only affects NEW indexes.
+  //
+  //   Choices:
+  //     "local" (default) — repo ID is `local/<basename>-<hash>`.
+  //       No git subprocess, no remote detection. Fast and portable.
+  //       Each folder gets its own index. Works for non-git projects,
+  //       local-only clones, and simple git workflows.
+  //
+  //     "git" — repo ID is `<owner>/<repo>` derived from the origin
+  //       remote URL. Runs a git subprocess on every index/reindex.
+  //       Enables monorepo subdir merging (multiple subdirs of the
+  //       same git root share one index). Requires a git working tree
+  //       with an origin remote. Falls back to local when detection
+  //       fails.
+  //
+  //   To switch an existing index: run invalidate_cache first, then
+  //   re-index with the new mode.
+
+  // "git_root_identity": true,
+  //   Deprecated boolean alias for identity_mode. When identity_mode
+  //   is not set, `true` here is equivalent to `"identity_mode": "git"`.
+  //   Prefer identity_mode for new configurations.
+
   // === Meta Response Control ===
   // Allowlist of _meta fields to include in responses.
   // [] (default) = no _meta at all (maximum token savings).
@@ -1261,6 +1527,32 @@ def generate_template() -> str:
   //   Set in global config to auto-create project configs on first index.
   //   Set in project config to enable ongoing adaptation.
 
+  // === Tool Profile ===
+  // Controls how many tools are loaded into the LLM context.
+  //   "core"     — ~16 essential tools (indexing, search, retrieval). Lowest token cost.
+  //   "standard" — core + analytics, architecture, quality tools (~40 tools).
+  //   "full"     — all tools including refactoring, session, and diagnostics (default).
+  // Tip: "core" saves ~5-6k schema tokens per session.
+  // "tool_profile": "full",
+
+  // === Compact Schemas ===
+  // When true, strips rarely-used advanced parameters (debug, fusion, semantic_*,
+  // fuzzy_*, etc.) from tool schemas. The server still accepts them — they're just
+  // hidden from the LLM to save tokens. Saves ~1-2k tokens on top of any profile.
+  // "compact_schemas": false,
+
+  // === Server Output ===
+  // Controls how tool responses are emitted:
+  //   "raw"      - always emit JSON output.
+  //   "encoded"  - always emit MUNCH-encoded output.
+  //   "adaptive" - compare JSON vs MUNCH size and encode only when savings clear
+  //                the threshold below (default).
+  // Legacy aliases "json"/"compact"/"auto" are still accepted.
+  // "server_output": "adaptive",
+  // "server_output_threshold": 0.15,
+  //   Minimum savings ratio required for adaptive mode to emit MUNCH.
+  //   Example: 0.15 means encoded output must be at least 15% smaller.
+
   // === Disabled Tools ===
   // Global: tools listed here are removed from the schema entirely.
   // Project: tools listed here are rejected at call_tool() with an
@@ -1273,6 +1565,85 @@ def generate_template() -> str:
     "test_summarizer",
   // {tools_str}
   ],
+
+  // === Tier-control escape hatch (issue #299) ===
+  // By default, `set_tool_tier` and `announce_model` survive `disabled_tools`
+  // so users can't lock themselves out of in-session tier switching. Set this
+  // to true to opt out of that safety net — useful when you're at a hard tool
+  // cap (e.g. Antigravity's 50-tool limit) and want to claw back two slots,
+  // and you accept that you can't switch tiers mid-session.
+  // "allow_disabling_tier_controls": false,
+
+  // === Tool Tier Bundles ===
+  // Which tools belong to each tier. Edit freely. Both tool_profile (below)
+  // and the runtime set_tool_tier / announce_model tools read from here.
+  // NOTE: disabled_tools applies AFTER tier filtering — a tool listed both
+  // in a bundle and in disabled_tools will not be exposed regardless of tier.
+  "tool_tier_bundles": {{
+    "core": [
+      "index_repo", "index_folder", "index_file",
+      "list_repos", "resolve_repo",
+      "get_repo_outline", "get_file_tree", "get_file_outline",
+      "search_symbols", "get_symbol_source", "get_file_content",
+      "search_text", "get_context_bundle", "get_ranked_context",
+      "assemble_task_context",
+      "find_importers", "find_references"
+    ],
+    "standard": [
+      "index_repo", "index_folder", "index_file",
+      "list_repos", "resolve_repo",
+      "get_repo_outline", "get_file_tree", "get_file_outline",
+      "search_symbols", "get_symbol_source", "get_file_content",
+      "search_text", "get_context_bundle", "get_ranked_context",
+      "assemble_task_context",
+      "find_importers", "find_references",
+      "summarize_repo", "embed_repo", "suggest_queries",
+      "search_columns", "check_references",
+      "get_dependency_graph", "get_class_hierarchy",
+      "get_related_symbols", "get_call_hierarchy",
+      "get_blast_radius", "check_rename_safe", "check_delete_safe", "check_edit_safe",
+      "find_implementations",
+      "get_impact_preview", "get_changed_symbols",
+      "get_symbol_diff", "get_symbol_provenance",
+      "get_pr_risk_profile", "get_symbol_complexity",
+      "get_churn_rate", "get_hotspots",
+      "get_symbol_importance", "get_repo_map", "find_dead_code",
+      "get_dead_code_v2", "get_untested_symbols", "find_similar_symbols",
+      "get_repo_health", "search_ast", "winnow_symbols",
+      "get_dependency_cycles", "get_coupling_metrics",
+      "get_layer_violations", "get_cross_repo_map", "get_group_contracts",
+      "get_tectonic_map", "get_signal_chains", "render_diagram",
+      "get_project_intel", "list_workspaces", "invalidate_cache"
+    ]
+  }},
+
+  // === Model → Tier Map ===
+  // Maps model identifiers (self-reported by the agent via plan_turn(model=...)
+  // or announce_model) to a tier. Matching is fuzzy: normalize (lowercase,
+  // strip provider prefix / date suffix / bracket suffix), then try exact,
+  // glob, substring, "*", hardcoded "full" fallback in that order.
+  // Keep keys specific where possible: very short substrings (e.g. "o1") can
+  // over-match model ids that merely contain that token.
+  "model_tier_map": {{
+    "claude-opus": "full",
+    "claude-sonnet": "standard",
+    "claude-haiku": "core",
+    "gpt-4o": "standard",
+    "gpt-5": "full",
+    "o1": "full",
+    "llama": "core",
+    "*": "full"
+  }},
+
+  // === Adaptive Tiering (opt-in) ===
+  // When true, the exposed tool list narrows at runtime based on the model
+  // identifier self-reported by the agent via plan_turn(model=...) or
+  // announce_model(). When false (default), the static tool_profile above
+  // controls the exposed tools for the whole session — the runtime tools
+  // accept their arguments but do not switch tiers. set_tool_tier is always
+  // honored regardless of this flag (explicit user override, not automatic
+  // behavior).
+  // "adaptive_tiering": false,
 
   // === Descriptions ===
   // Append text to shortened tool/param descriptions.
@@ -1339,6 +1710,59 @@ def generate_template() -> str:
   // "log_file": null,
   //   Path to log file. null = write to stderr.
 
+  // === Identity & Indexing Behavior ===
+  // "git_root_identity": true,
+  //   When the indexed path lives inside a git working tree, anchor
+  //   `index_folder` at the git root. Indexing a subdir then walks the
+  //   subdir only, but file paths are stored git-root-relative — so
+  //   `index ./packages` and `index ./scripts` coalesce into one repo
+  //   index per clone. Useful for monorepos and worktrees.
+  //   Set false to revert to pre-v1.96 behavior: `local/<folder>-<hash>`
+  //   identity derived from the resolved path, with no retargeting.
+  //   Choose `false` when you deliberately want a subdir to be its own
+  //   independent index, separate from any enclosing git repo.
+  //   (v1.108.2: the git-root probe is now properly skipped when this
+  //   is false — prior versions still paid the probe cost.)
+  // "git_blame_enabled": true,
+  //   Run the git_blame context provider during indexing to attach
+  //   `last_author` and `last_modified` to each file's context. The
+  //   walk is bounded (latest 20k commits or 2 years, whichever fires
+  //   first; 10s wall-clock cap). On legacy repos with very deep
+  //   history those bounds may still not be enough — set false to
+  //   skip the probe entirely. Index still builds; only the blame
+  //   metadata is omitted.
+
+  // === Summarization input policy ===
+  // "summarize_from_docstrings": true,
+  //   Controls the Tier 1 summarizer (docstring-first-sentence extraction).
+  //     true  - Default. Extract a one-line summary from each symbol's
+  //             docstring when present. Zero token cost.
+  //     false - Skip Tier 1 entirely. Summaries fall through to Tier 2
+  //             (AI summary, if configured) and then Tier 3 (signature
+  //             fallback). Recommended for security-conscious deployments
+  //             that want to eliminate the indirect-prompt-injection
+  //             surface docstring-derived summaries introduce. The host
+  //             agent's tool-output handling remains the primary IPI
+  //             control; this flag closes the docstring channel as a
+  //             defense-in-depth measure.
+
+  // === Cache shape ===
+  // "cache_mode": "full",
+  //   Controls what jcodemunch persists to ~/.code-index/<repo>/ on disk.
+  //     full          - Default. Symbol table + cached file bodies + outlines.
+  //                     Required for get_symbol_source and get_file_content.
+  //     metadata_only - Symbol table + outlines only. File bodies are extracted
+  //                     in memory during indexing and discarded; no bodies/
+  //                     directory is written. get_symbol_source and
+  //                     get_file_content return a "metadata_only_mode" error
+  //                     when invoked. All other tools (search_symbols,
+  //                     find_references, get_file_outline, etc.) work
+  //                     normally because they don't need bodies.
+  //   Set metadata_only when policy disallows a second on-disk copy of source
+  //   (managed-endpoint deployments where ~/.code-index/ would otherwise be
+  //   covered by Time Machine / iCloud / OneDrive sync that the canonical
+  //   clone is excluded from).
+
   // === Privacy & Telemetry ===
   // "redact_source_root": false,
   //   Replace absolute source_root paths with display_name in responses.
@@ -1349,6 +1773,22 @@ def generate_template() -> str:
   // "share_savings": true,
   //   Enable anonymous token savings telemetry (helps project funding).
   //   Set false/0 to disable.
+  // "perf_telemetry_enabled": false,
+  //   Persist per-tool latency rows (tool, duration_ms, ok, repo) to
+  //   ~/.code-index/telemetry.db. The in-memory ring (queryable via
+  //   analyze_perf and get_session_stats) is always tracked; this flag
+  //   only controls durable persistence.
+  // "perf_telemetry_max_rows": 100000,
+  //   Rolling cap on persisted perf rows; oldest rows trimmed in 1k batches
+  //   once exceeded. Lower this on small disks or short-lived deployments.
+  // "runtime_max_rows": 100000,
+  //   Rolling cap on rows in the runtime_* tables (per-repo). Hits the cap →
+  //   FIFO eviction in 1k batches. Phase 0 ships the schema; Phase 1+ ships
+  //   the ingest tools that fill these tables.
+  // "runtime_redact_enabled": true,
+  //   Enforce PII redaction at the runtime trace ingest chokepoint. Set
+  //   false ONLY for offline debugging on synthetic data — never on
+  //   production traces.
   // "summarizer_concurrency": 4,
   //   Number of parallel threads for AI summarization.
   //   Higher = faster indexing but more API calls.
@@ -1412,5 +1852,24 @@ def generate_template() -> str:
   // "path_map": "",
   //   Cross-platform path remapping. Format: "orig1=new1,orig2=new2".
   //   Allows indexes built on Linux to work on Windows and vice versa.
+
+  // === Mermaid Viewer Integration ===
+  // "render_diagram_viewer_enabled": false,
+  //   When true, render_diagram exposes an extra boolean parameter
+  //   `open_in_viewer` in its tool schema. When the caller sets
+  //   open_in_viewer=true, the produced mermaid is written as a
+  //   self-contained HTML file under <index_path>/temp/mermaid/ and
+  //   opened with the viewer resolved via `mermaid_viewer_path`.
+  //   When false (default), the parameter is hidden from the schema.
+  //   The temp folder is cleaned on server startup and shutdown.
+
+  // "mermaid_viewer_path": "",
+  //   Absolute path to the mmd-viewer executable. Used only when
+  //   render_diagram_viewer_enabled is true and the caller requests
+  //   open_in_viewer=true.
+  //   - Explicit path: used as-is (e.g. "C:/tools/mmd-viewer.exe").
+  //   - Empty string: falls back to "mmd-viewer" on $PATH.
+  //   If neither resolves, render_diagram still returns the mermaid
+  //   markup and adds a non-fatal `viewer_error` field to the result.
 }}
 '''

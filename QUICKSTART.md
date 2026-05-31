@@ -1,8 +1,35 @@
+#### One-click installs:
+
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_jCodeMunch-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white)](vscode:mcp/install?%7B%22name%22%3A%20%22jcodemunch%22%2C%20%22command%22%3A%20%22uvx%22%2C%20%22args%22%3A%20%5B%22--from%22%2C%20%22https%3A//github.com/jgravelle/jcodemunch-mcp/releases/download/v1.108.27/jcodemunch_mcp-1.108.27-py3-none-any.whl%22%2C%20%22jcodemunch-mcp%22%5D%7D)
+[![Install in VS Code Insiders](https://img.shields.io/badge/VS_Code_Insiders-Install-24bfa5?style=for-the-badge&logo=visualstudiocode&logoColor=white)](vscode-insiders:mcp/install?%7B%22name%22%3A%20%22jcodemunch%22%2C%20%22command%22%3A%20%22uvx%22%2C%20%22args%22%3A%20%5B%22--from%22%2C%20%22https%3A//github.com/jgravelle/jcodemunch-mcp/releases/download/v1.108.27/jcodemunch_mcp-1.108.27-py3-none-any.whl%22%2C%20%22jcodemunch-mcp%22%5D%7D)
+[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_jCodeMunch-000000?style=for-the-badge&logo=cursor&logoColor=white)](cursor://anysphere.cursor-deeplink/mcp/install?name=jcodemunch&config=eyJjb21tYW5kIjogInV2eCIsICJhcmdzIjogWyItLWZyb20iLCAiaHR0cHM6Ly9naXRodWIuY29tL2pncmF2ZWxsZS9qY29kZW11bmNoLW1jcC9yZWxlYXNlcy9kb3dubG9hZC92MS4xMDguMjcvamNvZGVtdW5jaF9tY3AtMS4xMDguMjctcHkzLW5vbmUtYW55LndobCIsICJqY29kZW11bmNoLW1jcCJdfQ==)
+[![Claude Code](https://img.shields.io/badge/Claude_Code-CLI_install-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](#works-with)
+[![Codex CLI](https://img.shields.io/badge/Codex_CLI-Config_install-10a37f?style=for-the-badge&logo=openai&logoColor=white)](#works-with)
+
+Prefer the command line? Install straight from the repo (always the latest; requires `git`, builds from source):
+
+```
+pip install git+https://github.com/jgravelle/jcodemunch-mcp.git
+uvx --from git+https://github.com/jgravelle/jcodemunch-mcp.git jcodemunch-mcp
+```
+
+> **Note:** plain `pip install jcodemunch-mcp` / `uvx jcodemunch-mcp` is temporarily unavailable while the package is under PyPI admin review (appeal filed, [#308](https://github.com/jgravelle/jcodemunch-mcp/issues/308)). The buttons and commands above work normally.
+
 # jCodeMunch Quick Start
 
 Get from zero to 95% token savings in one command.
 
 ---
+
+> **PyPI review in progress:** plain `pip install jcodemunch-mcp` /
+> `uvx jcodemunch-mcp` won't resolve while the package is under PyPI admin
+> review ([#308](https://github.com/jgravelle/jcodemunch-mcp/issues/308)).
+> Wherever a command below uses the bare name, substitute the GitHub-release
+> wheel or `git+https` install from the [top of this page](#one-click-installs)
+> (e.g. `pip install "git+https://github.com/jgravelle/jcodemunch-mcp.git"`, or in
+> MCP-client config `"command": "uvx", "args": ["--from",
+> "git+https://github.com/jgravelle/jcodemunch-mcp.git", "jcodemunch-mcp"]`).
+> Every other step is unchanged.
 
 ## The fast way (recommended)
 
@@ -30,6 +57,8 @@ Run `jcodemunch-mcp init --dry-run` to preview what it would do without changing
 After `init` completes, restart your MCP client(s). Confirm with `/mcp` in Claude Code — you should see `jcodemunch` listed as connected.
 
 > **Recommended:** use `uvx` instead of `pip install`. It resolves the package on demand and avoids PATH issues where MCP clients can't find the executable.
+
+> **`'uvx' is not recognized` (Windows / Cursor / any client)?** `uvx` ships with [uv](https://docs.astral.sh/uv/). Install it with `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`, then **fully restart your editor** so it picks up the new PATH. To skip uv entirely: `python -m pip install` the package and launch with `command: "python"`, `args: ["-m", "jcodemunch_mcp"]` instead.
 
 ---
 
@@ -126,9 +155,16 @@ openclaw mcp list
 }
 ```
 
-#### Other clients (Cursor, Windsurf, Roo, etc.)
+#### Other clients
 
-Any MCP-compatible client accepts the same JSON block above in its MCP config file.
+Works with **Cursor, Windsurf, Codex CLI, Continue, Cline, Roo Code, Zed, Goose, Hermes Agent, Paperclip** — and any other MCP-compatible client. Most accept the same JSON block above in their MCP config file. Codex CLI uses TOML instead:
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.jcodemunch]
+command = "uvx"
+args = ["jcodemunch-mcp"]
+```
 
 ### Step 3 — Tell your agent to use it
 
@@ -209,8 +245,12 @@ The agent will call `get_session_stats`, which returns:
 | `session_cost_avoided` | Estimated cost avoided this session, broken down by model |
 | `total_cost_avoided` | Lifetime cost avoided, broken down by model |
 | `tool_breakdown` | Per-tool token savings for the current session |
+| `latency_per_tool` | p50/p95/max/error_rate per tool exercised this session (v1.74.0+) |
+| `result_cache` | Hit-rate stats for the session result cache |
 
 Lifetime stats persist to `~/.code-index/session_stats.json`. If this file exists, jCodeMunch is working and saving you tokens. If the numbers are zero, the agent is likely still using built-in file tools — revisit Step 3 above.
+
+Want a slowest-tools / coldest-caches view? Ask: *"Run analyze_perf"* — the agent will call the `analyze_perf` tool and report which tools are slow and which caches are cold.
 
 ---
 
@@ -219,7 +259,7 @@ Lifetime stats persist to `~/.code-index/session_stats.json`. If this file exist
 | Goal | Tool |
 |------|------|
 | Index a local project | `index_folder { "path": "/your/project" }` |
-| Index a GitHub repo | `index_repo { "url": "owner/repo" }` |
+| Index a GitHub repo | `index_repo { "url": "owner/repo" }` (also accepts full `https://github.com/owner/repo`, `.git`, SSH, or bare `github.com/...` forms) |
 | Re-index one file after editing | `index_file { "path": "/your/project/src/foo.py" }` |
 | Find a function by name | `search_symbols { "repo": "...", "query": "funcName" }` |
 | Read a specific function | `get_symbol_source { "repo": "...", "symbol_id": "..." }` |

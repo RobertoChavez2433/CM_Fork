@@ -65,6 +65,7 @@ LANGUAGE_EXTENSIONS = {
     ".cs": "csharp",
     ".cshtml": "razor",
     ".razor": "razor",
+    ".astro": "astro",
     ".c": "c",
     ".h": "cpp",
     ".cpp": "cpp",
@@ -73,6 +74,18 @@ LANGUAGE_EXTENSIONS = {
     ".hpp": "cpp",
     ".hh": "cpp",
     ".hxx": "cpp",
+    ".ino": "arduino",
+    ".pde": "arduino",
+    # VHDL
+    ".vhd": "vhdl",
+    ".vhdl": "vhdl",
+    ".vho": "vhdl",
+    ".vhs": "vhdl",
+    # Verilog / SystemVerilog
+    ".v": "verilog",
+    ".vh": "verilog",
+    ".sv": "verilog",
+    ".svh": "verilog",
     ".swift": "swift",
     ".ex": "elixir",
     ".exs": "elixir",
@@ -138,6 +151,70 @@ LANGUAGE_EXTENSIONS = {
     # GraphQL
     ".graphql": "graphql",
     ".gql": "graphql",
+    # Pascal / Delphi / Object Pascal
+    ".pas": "pascal",
+    ".dpr": "pascal",
+    ".dpk": "pascal",
+    ".lpr": "pascal",
+    ".pp": "pascal",
+    # MATLAB / Octave (NOTE: .m conflicts with Objective-C; disambiguation in get_language_for_path)
+    ".mat": "matlab",
+    ".mlx": "matlab",
+    # Ada
+    ".adb": "ada",
+    ".ads": "ada",
+    # COBOL
+    ".cob": "cobol",
+    ".cbl": "cobol",
+    ".cpy": "cobol",
+    # Common Lisp
+    ".lisp": "commonlisp",
+    ".cl": "commonlisp",
+    ".lsp": "commonlisp",
+    ".asd": "commonlisp",
+    # Solidity
+    ".sol": "solidity",
+    # Zig
+    ".zig": "zig",
+    ".zon": "zig",
+    # PowerShell
+    ".ps1": "powershell",
+    ".psm1": "powershell",
+    ".psd1": "powershell",
+    # Apex (Salesforce)
+    ".cls": "apex",
+    ".trigger": "apex",
+    # OCaml
+    ".ml": "ocaml",
+    ".mli": "ocaml",
+    # F#
+    ".fs": "fsharp",
+    ".fsi": "fsharp",
+    ".fsx": "fsharp",
+    # Clojure
+    ".clj": "clojure",
+    ".cljs": "clojure",
+    ".cljc": "clojure",
+    ".edn": "clojure",
+    # Emacs Lisp
+    ".el": "elisp",
+    # Nim
+    ".nim": "nim",
+    ".nims": "nim",
+    ".nimble": "nim",
+    # Tcl
+    ".tcl": "tcl",
+    ".tk": "tcl",
+    ".itcl": "tcl",
+    # D
+    ".d": "dlang",
+    ".di": "dlang",
+    # PL/SQL (extend existing SQL)
+    ".pls": "sql",
+    ".plb": "sql",
+    ".pck": "sql",
+    ".pkb": "sql",
+    ".pks": "sql",
     # Assembly (multi-dialect: WLA-DX, NASM, GAS, CA65, MASM, etc.)
     ".asm": "asm",
     ".s": "asm",
@@ -559,6 +636,27 @@ RAZOR_SPEC = LanguageSpec(
     type_patterns=[],
 )
 
+# NOTE: .astro files are mixed-language Astro components — a TypeScript/JS
+# frontmatter section (between --- fences), HTML template body, optional
+# <script> and <style> blocks.  Extraction is handled by _parse_astro_symbols()
+# in extractor.py, which delegates frontmatter to the TypeScript parser and
+# inline <script> blocks to the JavaScript parser, matching the Razor strategy.
+# ts_language="astro" is a forward-compat marker: if tree-sitter-language-pack
+# ever bundles the virchau13/tree-sitter-astro grammar the generic spec-walk
+# path will activate automatically.
+ASTRO_SPEC = LanguageSpec(
+    ts_language="astro",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
 
 # C specification
 C_SPEC = LanguageSpec(
@@ -667,6 +765,83 @@ CPP_SPEC = LanguageSpec(
     container_node_types=["class_specifier", "struct_specifier", "union_specifier"],
     constant_patterns=["preproc_def"],
     type_patterns=["class_specifier", "struct_specifier", "union_specifier", "enum_specifier", "type_definition", "alias_declaration"],
+)
+
+
+# Arduino specification (C++ superset — same AST node types)
+ARDUINO_SPEC = LanguageSpec(
+    ts_language="arduino",
+    symbol_node_types={
+        "class_specifier": "class",
+        "struct_specifier": "type",
+        "union_specifier": "type",
+        "enum_specifier": "type",
+        "type_definition": "type",
+        "alias_declaration": "type",
+        "function_definition": "function",
+        "declaration": "function",
+        "field_declaration": "function",
+    },
+    name_fields={
+        "class_specifier": "name",
+        "struct_specifier": "name",
+        "union_specifier": "name",
+        "enum_specifier": "name",
+        "type_definition": "declarator",
+        "alias_declaration": "name",
+        "function_definition": "declarator",
+        "declaration": "declarator",
+        "field_declaration": "declarator",
+    },
+    param_fields={
+        "function_definition": "declarator",
+        "declaration": "declarator",
+        "field_declaration": "declarator",
+    },
+    return_type_fields={
+        "function_definition": "type",
+        "declaration": "type",
+        "field_declaration": "type",
+    },
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=["class_specifier", "struct_specifier", "union_specifier"],
+    constant_patterns=["preproc_def"],
+    type_patterns=["class_specifier", "struct_specifier", "union_specifier", "enum_specifier", "type_definition", "alias_declaration"],
+)
+
+
+# VHDL specification
+# No tree-sitter grammar available in tree-sitter-language-pack.
+# Custom regex parser in extractor.py via _parse_vhdl_symbols().
+VHDL_SPEC = LanguageSpec(
+    ts_language="vhdl",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Verilog / SystemVerilog specification
+# No tree-sitter grammar available in tree-sitter-language-pack.
+# Custom regex parser in extractor.py via _parse_verilog_symbols().
+VERILOG_SPEC = LanguageSpec(
+    ts_language="verilog",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
 )
 
 
@@ -1079,26 +1254,36 @@ SCALA_SPEC = LanguageSpec(
         "object_definition": "class",
         "trait_definition": "type",
         "enum_definition": "type",
+        "type_definition": "type",
         "function_definition": "function",
+        "function_declaration": "function",
+        "val_definition": "constant",
+        "var_definition": "constant",
     },
     name_fields={
         "class_definition": "name",
         "object_definition": "name",
         "trait_definition": "name",
         "enum_definition": "name",
+        "type_definition": "name",
         "function_definition": "name",
+        "function_declaration": "name",
+        "val_definition": "pattern",
+        "var_definition": "pattern",
     },
     param_fields={
         "function_definition": "parameters",
+        "function_declaration": "parameters",
     },
     return_type_fields={
         "function_definition": "return_type",
+        "function_declaration": "return_type",
     },
     docstring_strategy="preceding_comment",
     decorator_node_type="annotation",
-    container_node_types=["class_definition", "object_definition", "trait_definition"],
+    container_node_types=["class_definition", "object_definition", "trait_definition", "enum_definition"],
     constant_patterns=["val_definition", "var_definition"],
-    type_patterns=["trait_definition", "enum_definition"],
+    type_patterns=["trait_definition", "enum_definition", "type_definition"],
 )
 
 
@@ -1482,6 +1667,289 @@ OPENAPI_SPEC = LanguageSpec(
 )
 
 
+# Pascal / Delphi specification
+# tree-sitter node structure: defProc > declProc > identifier, declType > identifier
+# Custom parser in extractor.py via _parse_pascal_symbols().
+PASCAL_SPEC = LanguageSpec(
+    ts_language="pascal",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# MATLAB / Octave specification
+# tree-sitter node structure: function_definition > identifier, class_definition > identifier
+# Custom parser in extractor.py via _parse_matlab_symbols().
+MATLAB_SPEC = LanguageSpec(
+    ts_language="matlab",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Ada specification
+# tree-sitter node structure: subprogram_body > function_specification/procedure_specification > identifier
+# Custom parser in extractor.py via _parse_ada_symbols().
+ADA_SPEC = LanguageSpec(
+    ts_language="ada",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# COBOL specification
+# tree-sitter node structure: procedure_division > paragraph_header, section_header
+# Custom parser in extractor.py via _parse_cobol_symbols().
+COBOL_SPEC = LanguageSpec(
+    ts_language="cobol",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Common Lisp specification
+# tree-sitter node structure: defun > defun_header > sym_lit, list_lit for defclass/defstruct
+# Custom parser in extractor.py via _parse_commonlisp_symbols().
+COMMONLISP_SPEC = LanguageSpec(
+    ts_language="commonlisp",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Solidity specification
+# tree-sitter node structure: contract/interface/library_declaration > identifier,
+# function_definition/event_definition/modifier_definition > identifier
+# Custom parser in extractor.py via _parse_solidity_symbols().
+SOLIDITY_SPEC = LanguageSpec(
+    ts_language="solidity",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Zig specification
+# tree-sitter node structure: Decl > FnProto > IDENTIFIER, Decl > VarDecl > IDENTIFIER
+# Custom parser in extractor.py via _parse_zig_symbols().
+ZIG_SPEC = LanguageSpec(
+    ts_language="zig",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# PowerShell specification
+# tree-sitter node structure: function_statement > function_name,
+# class_statement > simple_name, enum_statement > simple_name
+# Custom parser in extractor.py via _parse_powershell_symbols().
+POWERSHELL_SPEC = LanguageSpec(
+    ts_language="powershell",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Apex (Salesforce) specification
+# tree-sitter node structure: class_declaration > identifier, method_declaration > identifier,
+# trigger_declaration > identifier, interface_declaration > identifier
+# Custom parser in extractor.py via _parse_apex_symbols().
+APEX_SPEC = LanguageSpec(
+    ts_language="apex",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# OCaml specification
+# tree-sitter node structure: value_definition > let_binding > value_name,
+# type_definition > type_binding > type_constructor, module_definition > module_binding > module_name
+# Custom parser in extractor.py via _parse_ocaml_symbols().
+OCAML_SPEC = LanguageSpec(
+    ts_language="ocaml",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# F# specification
+# tree-sitter node structure: function_or_value_defn > function_declaration_left/value_declaration_left > identifier
+# type_definition > record_type_defn/union_type_defn, module_defn > identifier
+# Custom parser in extractor.py via _parse_fsharp_symbols().
+FSHARP_SPEC = LanguageSpec(
+    ts_language="fsharp",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Clojure specification
+# tree-sitter node structure: list_lit > sym_lit (defn/def/defmacro/defprotocol/defrecord/defmulti)
+# Custom parser in extractor.py via _parse_clojure_symbols().
+CLOJURE_SPEC = LanguageSpec(
+    ts_language="clojure",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Emacs Lisp specification
+# tree-sitter node structure: function_definition > defun + symbol + list, special_form > defvar/defconst + symbol
+# macro_definition > defmacro + symbol + list
+# Custom parser in extractor.py via _parse_elisp_symbols().
+ELISP_SPEC = LanguageSpec(
+    ts_language="elisp",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Nim specification
+# tree-sitter node structure: proc_declaration/func_declaration > identifier + parameter_declaration_list
+# type_section > type_declaration > type_symbol_declaration, var/let/const_section > variable_declaration
+# template_declaration/macro_declaration > identifier
+# Custom parser in extractor.py via _parse_nim_symbols().
+NIM_SPEC = LanguageSpec(
+    ts_language="nim",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# Tcl specification
+# tree-sitter node structure: procedure > proc + simple_word + arguments + braced_word
+# namespace > namespace + word_list (eval <name> { ... })
+# Custom parser in extractor.py via _parse_tcl_symbols().
+TCL_SPEC = LanguageSpec(
+    ts_language="tcl",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
+# D specification
+# tree-sitter node structure: function_declaration > type + identifier + parameters + function_body
+# class_declaration/struct_declaration/interface_declaration > identifier + aggregate_body
+# enum_declaration > identifier, template_declaration > identifier
+# Custom parser in extractor.py via _parse_dlang_symbols().
+DLANG_SPEC = LanguageSpec(
+    ts_language="d",
+    symbol_node_types={},
+    name_fields={},
+    param_fields={},
+    return_type_fields={},
+    docstring_strategy="preceding_comment",
+    decorator_node_type=None,
+    container_node_types=[],
+    constant_patterns=[],
+    type_patterns=[],
+)
+
+
 # Language registry
 LANGUAGE_REGISTRY = {
     "python": PYTHON_SPEC,
@@ -1495,6 +1963,7 @@ LANGUAGE_REGISTRY = {
     "dart": DART_SPEC,
     "csharp": CSHARP_SPEC,
     "razor": RAZOR_SPEC,
+    "astro": ASTRO_SPEC,
     "c": C_SPEC,
     "swift": SWIFT_SPEC,
     "cpp": CPP_SPEC,
@@ -1533,11 +2002,30 @@ LANGUAGE_REGISTRY = {
     "graphql": GRAPHQL_SPEC,
     "autohotkey": AHK_SPEC,
     "asm": ASM_SPEC,
+    "arduino": ARDUINO_SPEC,
+    "vhdl": VHDL_SPEC,
+    "verilog": VERILOG_SPEC,
     "xml": XML_SPEC,
     "yaml": YAML_SPEC,
     "ansible": ANSIBLE_SPEC,
     "json": JSON_SPEC,
     "openapi": OPENAPI_SPEC,
+    "pascal": PASCAL_SPEC,
+    "matlab": MATLAB_SPEC,
+    "ada": ADA_SPEC,
+    "cobol": COBOL_SPEC,
+    "commonlisp": COMMONLISP_SPEC,
+    "solidity": SOLIDITY_SPEC,
+    "zig": ZIG_SPEC,
+    "powershell": POWERSHELL_SPEC,
+    "apex": APEX_SPEC,
+    "ocaml": OCAML_SPEC,
+    "fsharp": FSHARP_SPEC,
+    "clojure": CLOJURE_SPEC,
+    "elisp": ELISP_SPEC,
+    "nim": NIM_SPEC,
+    "tcl": TCL_SPEC,
+    "dlang": DLANG_SPEC,
 }
 
 logger = logging.getLogger(__name__)
@@ -1619,6 +2107,31 @@ def get_language_extensions() -> dict[str, str]:
     return LANGUAGE_EXTENSIONS
 
 
+def _looks_like_matlab_path(path: str) -> bool:
+    """Best-effort path heuristics for MATLAB .m files vs Objective-C .m files.
+
+    Returns True if the path likely belongs to a MATLAB project rather than
+    an Objective-C / iOS / macOS project.
+    """
+    lower = path.lower().replace("\\", "/")
+    parts = [p for p in lower.split("/") if p]
+    # Objective-C indicators: Xcode project dirs, iOS/macOS frameworks
+    _OBJC_MARKERS = frozenset({
+        "ios", "macos", "xcode", "cocoa", "objc", "objective-c",
+        "appdelegate", "viewcontroller", "uikit", "foundation",
+    })
+    # MATLAB indicators: typical MATLAB project dirs
+    _MATLAB_MARKERS = frozenset({
+        "matlab", "+", "toolbox", "simulink", "mex",
+    })
+    for part in parts:
+        if part in _OBJC_MARKERS:
+            return False
+        if part in _MATLAB_MARKERS:
+            return True
+    return False
+
+
 def get_language_for_path(path: str) -> "Optional[str]":
     """Return the language name for a file path, handling compound extensions.
 
@@ -1626,7 +2139,8 @@ def get_language_for_path(path: str) -> "Optional[str]":
     1. Well-known OpenAPI/Swagger basenames (openapi.yaml, swagger.json, …).
     2. Ansible path heuristics for YAML inventory/playbook files.
     3. Compound suffixes (e.g. ``.blade.php``, ``.openapi.yaml``).
-    4. Last extension (e.g. ``.php``).
+    4. MATLAB vs Objective-C disambiguation for ``.m`` files.
+    5. Last extension (e.g. ``.php``).
     """
     _apply_extra_extensions()
     import os as _os
@@ -1638,12 +2152,15 @@ def get_language_for_path(path: str) -> "Optional[str]":
     # 2. Path heuristics for Ansible YAML files
     if _looks_like_ansible_path(lower):
         return "ansible"
-    # 3. Compound extension (e.g. ".blade.php", ".openapi.yaml")
+    # 3. .m disambiguation: MATLAB vs Objective-C (default is objc in ext map)
+    if base.endswith(".m") and _looks_like_matlab_path(path):
+        return "matlab"
+    # 4. Compound extension (e.g. ".blade.php", ".openapi.yaml")
     first_dot = base.find(".")
     if first_dot != -1:
         compound = base[first_dot:]
         if compound in LANGUAGE_EXTENSIONS:
             return LANGUAGE_EXTENSIONS[compound]
-    # 4. Simple extension
+    # 5. Simple extension
     _, ext = _os.path.splitext(lower)
     return LANGUAGE_EXTENSIONS.get(ext)
