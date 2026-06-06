@@ -110,7 +110,7 @@ class TestConfigDefaults:
     """Test default config values."""
 
     @pytest.mark.parametrize("key,expected", [
-        ("max_folder_files", 2000),
+        ("max_folder_files", 10000),
         ("max_index_files", 10000),
         ("languages", None),
         ("disabled_tools", ["test_summarizer"]),
@@ -180,7 +180,7 @@ class TestConfigLoading:
         assert "languages" in content  # Template includes languages
 
         # And defaults should be available
-        assert get("max_folder_files") == 2000
+        assert get("max_folder_files") == 10000
         assert get("use_ai_summaries") == "auto"
 
     def test_missing_file_uses_defaults(self, monkeypatch):
@@ -197,7 +197,7 @@ class TestConfigLoading:
 
             load_config(str(Path(tmpdir) / "nonexistent"))
 
-            assert get("max_folder_files") == 2000
+            assert get("max_folder_files") == 10000
             assert get("use_ai_summaries") == "auto"
 
     def test_loads_valid_config(self, monkeypatch):
@@ -292,7 +292,7 @@ class TestConfigLoading:
             assert "invalid type" in caplog.text.lower()
 
             # Should use default
-            assert get("max_folder_files") == 2000
+            assert get("max_folder_files") == 10000
 
     def test_unknown_language_logs_warning(self, monkeypatch, caplog):
         """Unknown language in config should log warning and be filtered."""
@@ -357,7 +357,7 @@ class TestProjectConfig:
         # Project B should have max_folder_files=3000
         assert get("max_folder_files", repo=str(project_b.resolve())) == 3000
         # Remote repo should use global default
-        assert get("max_folder_files") == 2000
+        assert get("max_folder_files") == 10000
 
     def test_project_config_merges_over_global(self):
         """Should merge project config over global config."""
@@ -1617,7 +1617,7 @@ class TestLoadConfigWiredIntoMain:
         # Use the SAME module object that server.py imports
         import src.jcodemunch_mcp.config as cfg_module
         cfg_module._GLOBAL_CONFIG.clear()
-        cfg_module._GLOBAL_CONFIG.update({"max_folder_files": 2000})  # default
+        cfg_module._GLOBAL_CONFIG.update({"max_folder_files": 10000})  # default
 
         config_path = tmp_path / "config.jsonc"
         config_path.write_text('{"max_folder_files": 7777}')
@@ -1815,7 +1815,7 @@ class TestConfigTypeValidation:
 
     @pytest.mark.parametrize("key,bad_value,expected_default", [
         ("context_providers", '"true"', True),   # String instead of bool
-        ("max_folder_files", "2000.5", 2000),    # Float instead of int
+        ("max_folder_files", "2000.5", 10000),   # Float instead of int
         ("disabled_tools", '{"tool": "name"}', ["test_summarizer"]),  # Object instead of list
         ("extra_extensions", '[".lua"]', {}),     # List instead of dict
         ("meta_fields", '{"invalid": "dict"}', []),  # Dict instead of list

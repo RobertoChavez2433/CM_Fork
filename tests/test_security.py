@@ -387,8 +387,8 @@ class TestMaxIndexFilesConfig:
 
 
 class TestMaxFolderFilesConfig:
-    def test_default_is_lower_than_repo_default(self):
-        assert DEFAULT_MAX_FOLDER_FILES < DEFAULT_MAX_INDEX_FILES
+    def test_default_matches_repo_default(self):
+        assert DEFAULT_MAX_FOLDER_FILES == DEFAULT_MAX_INDEX_FILES
 
     def test_defaults_when_env_is_unset(self):
         from jcodemunch_mcp import config as config_module

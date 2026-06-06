@@ -279,7 +279,7 @@ DEFAULTS = {
     "use_ai_summaries": "auto",
     "trusted_folders": [],
     "trusted_folders_whitelist_mode": True,
-    "max_folder_files": 2000,
+    "max_folder_files": 10000,
     "max_index_files": 10000,
     "staleness_days": 7,
     "max_results": 500,
@@ -1428,7 +1428,7 @@ def generate_template() -> str:
   //   true = only trust folders in trusted_folders list (default, secure).
   //   false = trust all folders EXCEPT those in trusted_folders (blocklist mode).
 
-  // "max_folder_files": 2000,
+  // "max_folder_files": 10000,
   //   Maximum number of files to index when indexing a local folder.
   //   Prevents accidental massive indexing jobs.
 

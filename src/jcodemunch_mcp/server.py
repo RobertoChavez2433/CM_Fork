@@ -5797,7 +5797,7 @@ def _run_config(check: bool = False, init: bool = False, upgrade: bool = False) 
             return f"[{len(v)} items]" if len(v) > 3 else str(v)
         return str(v)
 
-    row("max_folder_files", _cfg.get("max_folder_files", 2000), _detect_source("max_folder_files", 2000))
+    row("max_folder_files", _cfg.get("max_folder_files", 10000), _detect_source("max_folder_files", 10000))
     row("max_index_files", _cfg.get("max_index_files", 10000), _detect_source("max_index_files", 10000))
     row("staleness_days", _cfg.get("staleness_days", 7), _detect_source("staleness_days", 7))
     row("max_results", _cfg.get("max_results", 500), _detect_source("max_results", 500))

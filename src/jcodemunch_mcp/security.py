@@ -412,11 +412,11 @@ DEFAULT_MAX_FILE_SIZE = 500 * 1024  # 500KB
 DEFAULT_MAX_INDEX_FILES = 10_000
 MAX_INDEX_FILES_ENV_VAR = "JCODEMUNCH_MAX_INDEX_FILES"
 
-# Local folders are indexed synchronously inside an MCP tool call, so the
-# default cap is intentionally lower to stay within client timeouts.
-# Users can raise it via JCODEMUNCH_MAX_FOLDER_FILES (or the legacy
-# JCODEMUNCH_MAX_INDEX_FILES, which is honoured as a fallback).
-DEFAULT_MAX_FOLDER_FILES = 2_000
+# Local folder indexing must not silently truncate modern app repositories.
+# Use the same default cap as repo indexing; users can lower or raise it via
+# max_folder_files, JCODEMUNCH_MAX_FOLDER_FILES, or the legacy
+# JCODEMUNCH_MAX_INDEX_FILES fallback.
+DEFAULT_MAX_FOLDER_FILES = 10_000
 MAX_FOLDER_FILES_ENV_VAR = "JCODEMUNCH_MAX_FOLDER_FILES"
 
 
@@ -444,9 +444,8 @@ def get_max_index_files(max_files: Optional[int] = None) -> int:
 def get_max_folder_files(max_files: Optional[int] = None) -> int:
     """Resolve the maximum indexed file count for local folder indexing.
 
-    The default (2,000) is intentionally lower than the GitHub repo default (10,000)
-    because local indexing runs synchronously inside an MCP tool call and
-    must complete within the client's timeout window.
+    The default matches the repo-indexing cap so local app indexes do not
+    silently truncate at a lower file count.
 
     Args:
         max_files: Explicit override. Must be a positive integer when provided.
